@@ -99,8 +99,6 @@ export class AiError extends Error {
  * ```
  */
 export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient {
-	// Read at runtime by the app's server, never by a build task, so Turborepo must not hash it.
-	// eslint-disable-next-line turbo/no-undeclared-env-vars
 	const apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY
 	if (!apiKey) throw new Error('Falta la clave de Anthropic: define ANTHROPIC_API_KEY o pasa apiKey a createAnthropic().')
 	const send = options.fetch ?? fetch
