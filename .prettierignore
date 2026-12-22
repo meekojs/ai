@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.dist-building/
+.claude/
+.codex/
+.worktrees/
+.serena/
+.pnpm-store/
+pnpm-lock.yaml
