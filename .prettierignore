@@ -5,5 +5,3 @@ dist/
 .codex/
 .worktrees/
 .serena/
-.pnpm-store/
-pnpm-lock.yaml
