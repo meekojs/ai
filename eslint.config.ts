@@ -11,7 +11,7 @@ export default defineEslint(
 			'perfectionist/sort-named-imports': 'error',
 			'@typescript-eslint/consistent-type-imports': ['error', { prefer: 'type-imports', fixStyle: 'separate-type-imports' }],
 		},
-		ignores: ['**/dist/**', '.claude/**', '.codex/**', '.worktrees/**', '.serena/**', '.pnpm-store/**'],
+		ignores: ['**/dist/**', '.claude/**', '.codex/**', '.worktrees/**', '.serena/**'],
 	},
 
 	{

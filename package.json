@@ -34,13 +34,16 @@
 		"README.md"
 	],
 	"scripts": {
-		"build": "node scripts/build-package.mjs",
-		"check": "tsc -p tsconfig.json --noEmit",
+		"build": "bun scripts/build-package.mjs",
+		"check": "bun check --no-script -p tsconfig.json",
 		"format": "prettier . --write",
 		"format:check": "prettier . --check",
 		"lint": "eslint .",
-		"prepack": "pnpm run build",
-		"test": "node --import tsx --test tests/*.test.ts"
+		"prepack": "bun run build",
+		"test": "bun test --parallel --timeout 240000"
+	},
+	"overrides": {
+		"@typescript-eslint/typescript-estree>minimatch": "^11.0.10"
 	},
 	"devDependencies": {
 		"@meekojs/eslint-plugin": "^1.16.0",
@@ -61,8 +64,11 @@
 	"peerDependencies": {
 		"@meekojs/meeko": ">=2 <3"
 	},
-	"packageManager": "pnpm@12.14.0",
+	"packageManager": "bun@1.5.0",
 	"engines": {
 		"node": ">=24"
-	}
+	},
+	"trustedDependencies": [
+		"esbuild"
+	]
 }

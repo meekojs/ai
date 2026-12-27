@@ -6,10 +6,10 @@ No hay `publish.yml`: el paquete sigue `private: true` y publicarlo lo decide Di
 
 ## Comandos
 
-Requiere Node.js 24+ y pnpm 12.14.0.
+Requiere Bun 1.5.0 y Node.js 24+: Bun instala, construye, comprueba los tipos y ejecuta las pruebas unitarias; ESLint y Prettier usan Node.js.
 
-- `pnpm install`, `pnpm build` (`dist/`), `pnpm check`, `pnpm lint`, `pnpm format:check`.
-- `pnpm test`; una sola prueba: `node --import tsx --test tests/<archivo>.test.ts`. Sin red: simulan `fetch`. Auxiliares en `tests/helpers.ts`.
+- `bun install`, `bun run build` (`dist/`), `bun run check`, `bun run lint`, `bun run format:check`. Con `run`: `bun build` y `bun test` son órdenes propias de Bun, no los scripts.
+- `bun run test`; una sola prueba: `bun test tests/<archivo>.test.ts`. También pasan con `node --import tsx --test`, que es como las ejecuta `core-main.yml`. Sin red: simulan `fetch`. Auxiliares en `tests/helpers.ts`.
 
 ## Reglas
 
@@ -18,6 +18,7 @@ Requiere Node.js 24+ y pnpm 12.14.0.
 - Los identificadores de modelo y los parámetros de la API se comprueban en la documentación de Anthropic, no de memoria.
 - Propaga la señal de cancelación hasta la petición al modelo: una respuesta abandonada también se paga.
 - TypeScript, identificadores en inglés y JSDoc público en español. Los imports relativos en `src/` no llevan `.js`. No edites `dist/`.
+- Los avisos de Dependabot no leen `bun.lock`: `audit.yml` ejecuta cada día `bun audit` y falla con una vulnerabilidad alta o crítica.
 - `@meekojs/meeko` es peer y devDependency: si usas algo nuevo del núcleo, sube el mínimo del peer. `core-main.yml` prueba cada día contra su `main`.
 
 ## Git
