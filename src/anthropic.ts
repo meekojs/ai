@@ -240,9 +240,14 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		let last = false
 		let spent = NO_USAGE
 		const onAttempt = (attempt: MessageDraft): void => {
-			for (const spend of spendsOf(attempt)) {
-				spent = addUsage(spent, spend.usage)
-				void (async () => chat.onSpend?.(spend))().catch(report)
+			try {
+				for (const spend of spendsOf(attempt)) {
+					spent = addUsage(spent, spend.usage)
+					void (async () => chat.onSpend?.(spend))().catch(report)
+				}
+			} catch (error) {
+				// The answer is already paid for: a count that cannot be read must not lose it.
+				report(error)
 			}
 		}
 		for (let round = 1; ; round++) {

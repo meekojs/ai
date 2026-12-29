@@ -30,59 +30,68 @@ interface Handover {
 	readonly trigger?: { readonly category?: null | string }
 }
 
+/** Lo que hizo un modelo en la respuesta, hasta terminar o hasta que otro tomó el relevo. */
+interface Turn {
+	/** Categoría del rechazo; `undefined` si no rechazó. */
+	readonly category?: null | string
+	readonly declined: boolean
+	readonly model: string
+	/** Tokens de salida, calculados por lo recibido. */
+	readonly outputTokens: number
+	readonly webSearches: number
+	readonly wrote: boolean
+}
+
 /**
  * Lo que se paga de un intento, haya terminado o no: una entrada por cada modelo que intervino. Vacío si ninguno
  * llegó a empezar o si el único rechazó sin coste.
  */
 export function spendsOf(message: MessageDraft): readonly ChatSpend[] {
 	if (!message.started) return []
+	const turns = turnsOf(message)
+	const known = usageOf(message.usage)
 	// The final count arrives with the reason why the answer stopped.
-	return message.stopReason === null ? estimatedSpends(message) : countedSpends(message)
+	const finished = message.stopReason !== null
+	return turns.flatMap(({ category, declined, model, outputTokens, webSearches, wrote }, index): ChatSpend[] => {
+		const last = index === turns.length - 1
+		// After a handover, the main count is the last model's, but may keep what the first one said at the start.
+		const counted = finished ? ((turns.length > 1 ? iterationsOf(message, model) : undefined) ?? (last ? known : undefined)) : undefined
+		if (declined && !wrote && !counted?.outputTokens && FREE_REFUSALS.has(category)) return []
+		// Each entry of `iterations` counts tokens, not searches.
+		const searches = Math.max(webSearches, last ? known.webSearches : 0)
+		if (counted) return [{ estimated: false, model, usage: { ...counted, webSearches: searches } }]
+		// The input is the one of whoever started: the others read almost the same.
+		return [{ estimated: true, model, usage: { ...known, outputTokens: Math.max(outputTokens, last ? known.outputTokens : 0), webSearches: searches } }]
+	})
 }
 
-function countedSpends({ content, model, refusal, stopReason, usage }: MessageDraft): ChatSpend[] {
-	const spends: ChatSpend[] = []
-	// The main count is only that of the last model; `iterations` has the others, in several entries if they used tools.
-	const iterations = (Array.isArray(usage.iterations) ? usage.iterations : []) as readonly ApiUsage[]
-	for (const { from, trigger } of content.filter(isHandover)) {
-		const declined = iterations.filter((entry) => entry.model === from?.model && entry.model !== model).map(usageOf)
-		const total = declined.reduce(addUsage, NO_USAGE)
-		if (from?.model && declined.length > 0 && isCharged(total.outputTokens > 0, trigger?.category)) spends.push({ estimated: false, model: from.model, usage: total })
-	}
-	const own = usageOf(usage)
-	if (stopReason !== 'refusal' || isCharged(own.outputTokens > 0, refusal)) spends.push({ estimated: false, model, usage: own })
-	return spends
-}
-
-/** Reparte lo recibido entre los modelos que se relevaron. La entrada se da por igual en todos: solo se conoce la del primero en escribir. */
-function estimatedSpends({ content, inputs, model, usage }: MessageDraft): ChatSpend[] {
-	const known = usageOf(usage)
-	const spends: ChatSpend[] = []
+/** Reparte lo recibido entre los modelos que se relevaron. */
+function turnsOf({ content, inputs, model, refusal, stopReason }: MessageDraft): readonly Turn[] {
+	const turns: Turn[] = []
 	let chars = 0
-	let searches = 0
+	let webSearches = 0
 	let wrote = false
-	const close = (writer: string, least = 0): void => {
-		spends.push({ estimated: true, model: writer, usage: { ...known, outputTokens: Math.max(least, Math.ceil(chars / CHARS_PER_TOKEN)), webSearches: searches } })
+	const close = (writer: string, declined: boolean, category?: null | string): void => {
+		turns.push({ category, declined, model: writer, outputTokens: Math.ceil(chars / CHARS_PER_TOKEN), webSearches, wrote })
+		chars = webSearches = 0
+		wrote = false
 	}
 	content.forEach((block, index) => {
-		if (isHandover(block)) {
-			if (block.from?.model && isCharged(wrote, block.trigger?.category)) close(block.from.model)
-			chars = searches = 0
-			wrote = false
-			return
-		}
+		if (isHandover(block)) return close(block.from?.model ?? model, true, block.trigger?.category)
 		wrote = true
 		for (const text of [block.text, block.thinking, inputs.get(index)]) if (typeof text === 'string') chars += text.length
 		// A failed search brings an error instead of a list, and is not charged.
-		if (block.type === 'web_search_tool_result' && Array.isArray(block.content)) searches++
+		if (block.type === 'web_search_tool_result' && Array.isArray(block.content)) webSearches++
 	})
-	close(model, known.outputTokens)
-	return spends
+	close(model, stopReason === 'refusal', refusal)
+	return turns
 }
 
-/** Si se cobra un modelo que rechazó la petición. */
-function isCharged(wrote: boolean, category: unknown): boolean {
-	return wrote || !FREE_REFUSALS.has(category)
+/** La cuenta final de un modelo cuando hubo relevo. Son varias entradas si usó herramientas; `undefined` si la API no da ninguna. */
+function iterationsOf({ usage: { iterations } }: MessageDraft, model: string): ChatUsage | undefined {
+	if (!Array.isArray(iterations)) return
+	const usages = (iterations as readonly ApiUsage[]).filter((entry) => entry.model === model).map(usageOf)
+	return usages.length > 0 ? usages.reduce(addUsage) : undefined
 }
 
 function isHandover(block: ContentBlock): block is ContentBlock & Handover {

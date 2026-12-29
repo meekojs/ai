@@ -122,11 +122,14 @@ describe('when another model takes over from the one that refused', () => {
 		{ delta: { stop_reason: 'end_turn' }, type: 'message_delta', usage: { input_tokens: 51, iterations: [...declined, iteration('second', 51, 20)], output_tokens: 20 } },
 		{ type: 'message_stop' },
 	]
+	const found = (index: number) => block(index, { content: [], tool_use_id: 's', type: 'web_search_tool_result' })
 	const answered = 'second: 51 in, 20 out'
 
 	for (const [name, events, expected] of [
 		['halfway, both are reported', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...words(2, 9), ...ending(iteration('first', 50, 100))], ['first: 50 in, 100 out', answered]],
 		['after using tools, its entries are added up', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...ending(iteration('first', 50, 100), iteration('first', 70, 5))], ['first: 120 in, 105 out', answered]],
+		['after searching, its searches are its own', [opening('first'), ...found(0), ...found(1), ...handover(2, 'cyber'), ...words(3, 9), ...ending(iteration('first', 50, 100))], ['first: 50 in, 100 out, 2 searches', answered]],
+		['and its final count is missing, it is estimated', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...words(2, 9), ...ending()], ['first: 51 in, 10 out, estimated', answered]],
 		['before writing, for a free reason, only the second is reported', [opening('second'), ...handover(0, 'cyber'), ...words(1, 9), ...ending(iteration('first', 50, 0))], [answered]],
 		['before writing, for a charged reason, both are reported', [opening('second'), ...handover(0, 'bio'), ...words(1, 9), ...ending(iteration('first', 50, 0))], ['first: 50 in, 0 out', answered]],
 		['and the answer is cut later, each one is estimated by what it wrote', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...words(2, 9)], ['first: 50 in, 10 out, estimated', 'second: 50 in, 3 out, estimated']],
@@ -140,7 +143,7 @@ describe('when another model takes over from the one that refused', () => {
 			await claude.generate(request).catch(() => {})
 
 			assert.deepEqual(
-				spends.map(({ estimated, model, usage }) => `${model}: ${usage.inputTokens} in, ${usage.outputTokens} out${estimated ? ', estimated' : ''}`),
+				spends.map(({ estimated, model, usage }) => `${model}: ${usage.inputTokens} in, ${usage.outputTokens} out${usage.webSearches ? `, ${usage.webSearches} searches` : ''}${estimated ? ', estimated' : ''}`),
 				expected,
 			)
 		})
@@ -167,6 +170,18 @@ test('a request that Anthropic rejects spends nothing', async () => {
 	await assert.rejects(claude.generate(request))
 
 	assert.deepEqual(spends, [])
+})
+
+test('a count that cannot be read does not lose the answer', async () => {
+	const errors: unknown[] = []
+	const events = [started, ...thirtyChars, ...block(1, { from: { model: 'first' }, to: { model: 'second' }, type: 'fallback' }), { delta: { stop_reason: 'end_turn' }, type: 'message_delta', usage: { iterations: [null] } }, { type: 'message_stop' }]
+	const { claude, request } = spending(
+		fakeFetch(() => chunkedResponse([serverSentEvents(events)])),
+		{ onError: (error) => errors.push(error) },
+	)
+
+	assert.equal((await claude.generate(request)).model, 'second')
+	assert.equal(errors.length, 1)
 })
 
 test('failing to write down the spend does not lose the answer', async () => {
