@@ -36,6 +36,7 @@
 	"scripts": {
 		"build": "bun scripts/build-package.mjs",
 		"check": "bun check --no-script -p tsconfig.json",
+		"check:api": "bun scripts/check-api.ts",
 		"format": "prettier . --write",
 		"format:check": "prettier . --check",
 		"lint": "eslint .",
