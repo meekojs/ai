@@ -119,7 +119,7 @@ const checks: Record<string, () => Promise<unknown>> = {
 		const { text } = await claude.generate({
 			effort: 'high',
 			maxTokens: 4000,
-			messages: ask('¿A qué ciudad va el pedido 7? Antes de usar cada herramienta, razona si 7919 es primo y dímelo al final.'),
+			messages: ask('¿A qué ciudad va el pedido 7, y es primo el número 7919?'),
 			onRound: (round) => {
 				rounds.push(round.round)
 				count(round)
@@ -139,13 +139,32 @@ const checks: Record<string, () => Promise<unknown>> = {
 	async limit() {
 		const { stopReason, text } = await claude.generate({ cache: '5m', maxRounds: 2, messages: ask('¿A qué ciudad va el pedido 7? Si no llegas a saberlo, dilo.'), onRound: count, tools: orderTools() })
 		assert.equal(stopReason, 'end')
-		assert.ok(text)
+		assert.ok(text.length > 20 && text.length < 1000, text)
 		return text
 	},
+	/** Tras buscar llama a una herramienta propia: los resultados cifrados tienen que volver intactos a la API. */
 	async search() {
-		const { sources, text, usage } = await claude.generate({ maxTokens: 4000, messages: ask('Busca en la web cuál es la última versión estable de Node.js y respóndelo en una frase.'), onRound: count, tools: [webSearch({ maxUses: 1 })] })
+		let saved = ''
+		const save = defineTool({ description: 'Guarda la versión encontrada.', input: schemaOf({ version: 'string' }), name: 'save_version', run: ({ version }) => void (saved = version) })
+		const { sources, text, usage } = await claude.generate({
+			maxTokens: 4000,
+			messages: ask('Busca en la web cuál es la última versión estable de Node.js, guárdala con save_version y después respóndela en una frase.'),
+			onRound: count,
+			tools: [webSearch({ maxUses: 2 }), save],
+		})
 		assert.ok(usage.webSearches > 0, 'no buscó')
+		assert.ok(saved, 'no guardó')
+		return { saved, sources, text }
+	},
+	async sources() {
+		const { sources, text } = await claude.generate({ maxTokens: 4000, messages: ask('Busca en la web cuál es la última versión estable de Node.js y respóndelo en una frase.'), onRound: count, tools: [webSearch({ maxUses: 2 })] })
 		assert.ok(sources.length > 0, 'no hay fuentes')
+		return { sources, text }
+	},
+	/** Con filtro hay un contenedor de Anthropic de por medio. No siempre cita, así que aquí no se exige. */
+	async filter() {
+		const { sources, stopReason, text } = await claude.generate({ maxTokens: 4000, messages: ask('Busca en la web cuál es la última versión estable de Bun y respóndelo en una frase.'), onRound: count, tools: [webSearch({ filter: true, maxUses: 3 })] })
+		assert.equal(stopReason, 'end')
 		return { sources, text }
 	},
 	async fetch() {
@@ -153,7 +172,7 @@ const checks: Record<string, () => Promise<unknown>> = {
 			maxTokens: 4000,
 			messages: ask('Abre https://example.com y dime en una frase para qué sirve ese dominio.'),
 			onRound: count,
-			tools: [webFetch({ allowedDomains: ['example.com'], citations: true, filter: false, maxContentTokens: 2000, maxUses: 1 })],
+			tools: [webFetch({ allowedDomains: ['example.com'], citations: true, maxContentTokens: 2000, maxUses: 1 })],
 		})
 		assert.ok(
 			sources.some(({ url }) => url.includes('example.com')),

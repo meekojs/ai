@@ -9,6 +9,12 @@ export function isToolBlock({ type }: ContentBlock): boolean {
 	return type === 'tool_use' || type === 'server_tool_use' || type.endsWith('_tool_result')
 }
 
+/** Si queda una herramienta de Anthropic sin ejecutar: lo hará en la petición siguiente, que solo admite resultados. */
+export function hasPendingServerTool(content: readonly ContentBlock[]): boolean {
+	const answered = new Set(content.map((block) => block.tool_use_id))
+	return content.some(({ id, type }) => type === 'server_tool_use' && !answered.has(id))
+}
+
 /**
  * El contenido de una respuesta tal como hay que devolverlo en la vuelta siguiente: sin cambios, salvo
  * si otro modelo tomó el relevo a medias. Entonces sobra lo que el primero dejó sin terminar.

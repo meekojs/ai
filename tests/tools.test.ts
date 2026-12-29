@@ -202,12 +202,25 @@ describe('tool rounds', () => {
 })
 
 describe('limits', () => {
-	test('the last round cannot use tools', async () => {
+	test('the last round cannot use tools, and the model is told', async () => {
 		const { fetch, result } = ask([asks(call('a')), answers()], { maxRounds: 2 })
 		await result
 
 		assert.equal(sentBody(fetch, 0).tool_choice, undefined)
 		assert.deepEqual(sentBody(fetch, 1).tool_choice, { type: 'none' })
+		const content = lastContent(fetch, 1) as { type: string }[]
+		assert.deepEqual(
+			content.map(({ type }) => type),
+			['tool_result', 'text'],
+		)
+	})
+
+	test('while a web search is pending, only the results go back', async () => {
+		const pending = { id: 's', input: { query: 'x' }, name: 'web_search', type: 'server_tool_use' }
+		const { fetch, result } = ask([asks(pending, call('a')), answers()], { maxRounds: 2 })
+		await result
+
+		assert.equal((lastContent(fetch, 1) as unknown[]).length, 1)
 	})
 
 	test('the last round does not save a conversation that nobody can read', async () => {
@@ -269,7 +282,7 @@ test('generateObject can use tools before answering, and ignores a comment befor
 
 describe('web tools', () => {
 	test('their options reach Anthropic in its format', () => {
-		assert.deepEqual(webSearch({ allowedDomains: ['example.com'], filter: false, location: { country: 'PE' }, maxUses: 2 }).definition, {
+		assert.deepEqual(webSearch({ allowedDomains: ['example.com'], location: { country: 'PE' }, maxUses: 2 }).definition, {
 			allowed_callers: ['direct'],
 			allowed_domains: ['example.com'],
 			max_uses: 2,
@@ -277,7 +290,7 @@ describe('web tools', () => {
 			type: 'web_search_20260318',
 			user_location: { country: 'PE', type: 'approximate' },
 		})
-		assert.deepEqual(webFetch({ blockedDomains: ['example.com'], citations: true, maxContentTokens: 900 }).definition, {
+		assert.deepEqual(webFetch({ blockedDomains: ['example.com'], citations: true, filter: true, maxContentTokens: 900 }).definition, {
 			blocked_domains: ['example.com'],
 			citations: { enabled: true },
 			max_content_tokens: 900,

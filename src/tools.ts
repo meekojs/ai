@@ -91,8 +91,9 @@ export interface WebToolOptions {
 	readonly allowedDomains?: readonly string[]
 	readonly blockedDomains?: readonly string[]
 	/**
-	 * El modelo filtra con código lo que encuentra antes de leerlo, y gasta menos (por defecto). Con
-	 * `false` lo lee entero: lo necesitan los modelos anteriores a Claude 4.6, Haiku 4.5 y la retención cero.
+	 * El modelo filtra con código lo que encuentra antes de leerlo. Puede ahorrar tokens en búsquedas largas,
+	 * pero gasta usos en intentos fallidos y a veces no cita las páginas, así que `sources` puede quedar
+	 * vacío. Exige Claude 4.6 o posterior y no vale con retención cero. Por defecto, no filtra.
 	 */
 	readonly filter?: boolean
 	/** Usos como máximo en cada respuesta. */
@@ -129,7 +130,7 @@ export function webFetch({ citations, maxContentTokens, ...options }: WebFetchOp
 	}
 }
 
-function webTool({ allowedDomains, blockedDomains, filter = true, maxUses }: WebToolOptions): object {
+function webTool({ allowedDomains, blockedDomains, filter = false, maxUses }: WebToolOptions): object {
 	return {
 		...(allowedDomains ? { allowed_domains: allowedDomains } : {}),
 		...(blockedDomains ? { blocked_domains: blockedDomains } : {}),
