@@ -11,11 +11,17 @@ import { CHAT_STREAM_CONTENT_TYPE } from './types'
 /** Estado de `useChat`: sin petición, esperando o recibiendo la respuesta, o con un fallo. */
 export type ChatStatus = 'error' | 'idle' | 'streaming'
 
-/** Fallo de la última petición de `useChat`. `status` es el HTTP de tu ruta, si respondió con error. */
+/**
+ * Fallo de la última petición de `useChat`. `status` es el HTTP de tu ruta, si respondió con error. Una respuesta
+ * que llega sin texto falla con `max_tokens` (el modelo gastó el límite pensando), `refusal` (la rechazó) o `provider`.
+ */
 export interface ChatError {
 	readonly code: ChatErrorCode | 'http'
 	readonly status?: number
 }
+
+/** Qué falló si la respuesta acaba sin texto. Con `end` no falló nada: una herramienta puede haber contestado con sus datos. */
+const EMPTY_REPLY_ERRORS: Record<ChatStopReason, ChatErrorCode | null> = { end: null, max_tokens: 'max_tokens', other: 'provider', refusal: 'refusal' }
 
 /** Opciones de `useChat`. */
 export interface UseChatOptions {
@@ -29,7 +35,7 @@ export interface UseChatOptions {
 	readonly initialMessages?: readonly ChatMessage[]
 	/** Se llama con cada dato que envían tus herramientas (`emit`, `announce`). Compruébalo antes de usarlo. */
 	readonly onData?: (data: unknown) => void
-	/** Se llama al terminar cada respuesta completa. */
+	/** Se llama al terminar cada respuesta, también si llegó sin texto. */
 	readonly onFinish?: (message: ChatMessage, stopReason: ChatStopReason) => void
 }
 
@@ -115,7 +121,8 @@ export function useChat(options: UseChatOptions): Chat {
 						notify(() => options.onData?.(event.data))
 						break
 					case 'done': {
-						const message = settle(null, event.sources)
+						const code = reply ? null : EMPTY_REPLY_ERRORS[event.stopReason]
+						const message = settle(code && { code }, event.sources)
 						notify(() => options.onFinish?.(message, event.stopReason))
 						return
 					}

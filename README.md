@@ -68,6 +68,8 @@ const chat = useChat({ api: '/api/chat' })
 
 `useChat` envía el token CSRF de la sesión igual que los clientes de Meeko. Si la respuesta falla, el mensaje del usuario se conserva y `chat.error.value.code` dice qué pasó (`auth`, `rate_limited`, `overloaded`, `network`, `http`…), sin detalles internos del proveedor, para que la interfaz muestre su propio texto.
 
+Una respuesta también falla si llega sin texto: `max_tokens` si el modelo gastó todo el límite pensando (sube `maxTokens` o baja `effort`) y `refusal` si la rechazó. Si se cortó a medias, el texto se conserva sin error y `onFinish` recibe el motivo en `stopReason`.
+
 ## API
 
 ### `@meekojs/ai/server`
@@ -169,6 +171,7 @@ const { text } = await claude.generate({ messages, tools: [findOrder] })
 - `run` devuelve un texto o un valor que se pueda pasar a JSON (un `Map` o unos bytes, no), y el modelo lo lee entero: devuelve solo lo necesario.
 - El mensaje de un `ToolError` le llega al modelo, para que corrija o lo explique. De cualquier otro error solo sabe que hubo un fallo, y el detalle va a `onError`.
 - El esquema se convierte en modo estricto, así que rigen los límites de «Salida estructurada». `strict: false` lo envía sin convertir. La entrada se valida siempre.
+- Tu ruta recibe solo el texto de las respuestas anteriores, no las herramientas que usaron. Con `tools`, el paquete se lo explica al modelo al final de `system`: sin ello, niega haber hecho la consulta y se desdice.
 - En `stream`, el texto de antes y de después de una herramienta llega separado por una línea en blanco. `text` trae solo la respuesta final.
 
 ### Avisos en el chat

@@ -24,6 +24,8 @@ const DEFAULT_MAX_RETRIES = 2
 const DEFAULT_TIMEOUT = 5 * 60_000
 /** Acompaña a los últimos resultados: sin este aviso, el modelo intenta seguir usando herramientas y divaga. */
 const CLOSING_NOTE = 'Ya no puedes usar más herramientas. Responde ahora, en el idioma del usuario, con lo que has averiguado, y di lo que te haya faltado.'
+/** Tu ruta guarda solo el texto de cada respuesta: sin este aviso, el modelo cree que se la inventó y se desdice. */
+const HISTORY_NOTE = 'De tus respuestas anteriores en esta conversación solo ves el texto, no las herramientas que usaste para darlas. Que no las veas no significa que no las usaras: no te desdigas por eso.'
 /** Lo que admite `setTimeout`: con más, se dispara en el acto. */
 const MAX_TIMEOUT = 2 ** 31 - 1
 const DEFAULT_BASE_URL = 'https://api.anthropic.com'
@@ -220,13 +222,15 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		const cacheControl = cache && { cache_control: { ttl: cache, type: 'ephemeral' } }
 		const fallback = options.fallback !== false && MODELS_WITH_FALLBACK.has(model)
 		const messages = toApiMessages(chat.messages)
+		// Also in the first message: instructions that change later would leave the cached conversation unusable.
+		const system = [chat.system, tools.length > 0 && HISTORY_NOTE].filter(Boolean).join('\n\n')
 		const request = {
 			max_tokens: chat.maxTokens ?? options.maxTokens ?? DEFAULT_MAX_TOKENS,
 			// The conversation only grows: the API rejects one whose earlier messages, tools or instructions change.
 			messages,
 			model,
 			// The conversation gets its own breakpoint; this one lets other conversations reuse the instructions.
-			...(chat.system ? { system: cacheControl ? [{ ...cacheControl, text: chat.system, type: 'text' }] : chat.system } : {}),
+			...(system ? { system: cacheControl ? [{ ...cacheControl, text: system, type: 'text' }] : system } : {}),
 			...cacheControl,
 			...(effort || format ? { output_config: { ...(effort ? { effort } : {}), ...(format ? { format } : {}) } } : {}),
 			...(fallback ? { fallbacks: 'default' } : {}),
