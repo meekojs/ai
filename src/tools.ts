@@ -5,6 +5,9 @@ import { jsonSchemaOf, strictJsonSchema } from './json-schema'
 
 const WEB_SEARCH_TOOL = 'web_search_20260318'
 const WEB_FETCH_TOOL = 'web_fetch_20260318'
+/** Lo que lee el modelo cuando una herramienta no devuelve nada: sin ello no sabe si funcionó. */
+const NO_OUTPUT = 'Hecho.'
+const INTERNAL_ERROR = 'La herramienta falló por un error interno.'
 /** Motivos que se le cuentan al modelo cuando la entrada no es válida; con más, solo gasta. */
 const MAX_INPUT_ISSUES = 10
 
@@ -19,7 +22,7 @@ export interface ChatTool {
 	/** Definición que recibe la API. */
 	readonly definition: Readonly<Record<string, unknown>> & { readonly name: string }
 	/** Valida la entrada, ejecuta la herramienta y devuelve el texto que lee el modelo. Las de Anthropic se ejecutan allí. */
-	readonly execute?: (input: unknown, context: ToolContext) => Promise<string | undefined>
+	readonly execute?: (input: unknown, context: ToolContext) => Promise<string>
 }
 
 /** Definición de una herramienta propia. */
@@ -31,7 +34,8 @@ export interface ToolOptions<S extends JsonSchemaSource> {
 	/** Nombre para el modelo: letras, números, `_` y `-`. */
 	readonly name: string
 	/**
-	 * Ejecuta la herramienta. Un texto llega al modelo tal cual y lo demás, como JSON. Lanza
+	 * Ejecuta la herramienta. Un texto llega al modelo tal cual y lo demás, como JSON: convierte antes lo
+	 * que no lo sea (`Map`, bytes). Lanza
 	 * {@link ToolError} para explicarle un fallo; de cualquier otro error solo sabe que ocurrió.
 	 */
 	readonly run: (input: SchemaOutput<S>, context: ToolContext) => unknown
@@ -74,7 +78,9 @@ export function defineTool<S extends JsonSchemaSource>({ description, input: sch
 			const result = await schema['~standard'].validate(input)
 			if (result.issues) throw new ToolError(`La entrada no es válida. ${describeIssues(result.issues)}`)
 			const output = await run(result.value as SchemaOutput<S>, context)
-			return typeof output === 'string' ? output : JSON.stringify(output)
+			// A returned error would reach the model as an empty object that looks like a success.
+			if (output instanceof Error) throw output
+			return typeof output === 'string' ? output : (JSON.stringify(output) ?? NO_OUTPUT)
 		},
 	}
 }
@@ -142,10 +148,10 @@ export function runTools(calls: readonly ContentBlock[], tools: readonly ChatToo
 				if (!execute) throw new ToolError('Esa herramienta no existe.')
 				return { ...result, content: await execute(input, context) }
 			} catch (error) {
-				if (error instanceof ToolError) return { ...result, content: error.message, is_error: true }
+				if (error instanceof ToolError) return { ...result, content: error.message || INTERNAL_ERROR, is_error: true }
 				// A canceled request makes its tools fail: that is not a bug to report.
 				if (!context.signal.aborted) report(error)
-				return { ...result, content: 'La herramienta falló por un error interno.', is_error: true }
+				return { ...result, content: INTERNAL_ERROR, is_error: true }
 			}
 		}),
 	)

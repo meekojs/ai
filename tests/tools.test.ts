@@ -143,6 +143,36 @@ describe('tool rounds', () => {
 		assert.equal(fetch.calls.length, 1)
 	})
 
+	test('a tool does not run if the answer was canceled before', async () => {
+		const controller = new AbortController()
+		let runs = 0
+		const { result } = ask([asks(call('a')), answers()], { onRound: () => controller.abort(), signal: controller.signal, tools: [orderTool(() => runs++)] })
+
+		await assert.rejects(result, (error: unknown) => error instanceof AiError && error.code === 'aborted')
+		assert.equal(runs, 0)
+	})
+
+	test('a tool that returns nothing tells the model that it finished', async () => {
+		const { fetch, result } = ask([asks(call('a')), answers()], { tools: [orderTool(() => undefined)] })
+		await result
+
+		assert.deepEqual(lastContent(fetch, 1), [{ content: 'Hecho.', tool_use_id: 'a', type: 'tool_result' }])
+	})
+
+	test('an onError that fails does not break the answer', async () => {
+		const { result } = ask(
+			[asks(call('a')), answers()],
+			{ tools: [orderTool(() => new Error('returned'))] },
+			{
+				onError: () => {
+					throw new Error('no log')
+				},
+			},
+		)
+
+		assert.equal((await result).text, 'Salió ayer.')
+	})
+
 	test('a call cut by the token limit is not run', async () => {
 		let runs = 0
 		const { result } = ask([() => anthropicMessage([call('a')], 'max_tokens')], { tools: [orderTool(() => runs++)] })
@@ -180,6 +210,21 @@ describe('limits', () => {
 		assert.deepEqual(sentBody(fetch, 1).tool_choice, { type: 'none' })
 	})
 
+	test('the last round does not save a conversation that nobody can read', async () => {
+		const { fetch, result } = ask([asks(call('a')), answers()], { cache: '5m', maxRounds: 2 })
+		await result
+
+		assert.deepEqual(sentBody(fetch, 0).cache_control, { ttl: '5m', type: 'ephemeral' })
+		assert.equal(sentBody(fetch, 1).cache_control, undefined)
+	})
+
+	test('the usage includes the attempts that had to be repeated', async () => {
+		const discarded = () => anthropicMessage([text('{')], 'schema_enforcement_failed')
+		const { result } = ask([discarded, answers()], {})
+
+		assert.equal((await result).usage.inputTokens, 20)
+	})
+
 	test('a maxRounds that would not limit anything is rejected before asking', async () => {
 		const { fetch, result } = ask([asks(call('a'))], { maxRounds: Number.NaN })
 
@@ -214,8 +259,8 @@ test('a stream separates the text before and after a tool', async () => {
 	assert.equal(shown, 'Voy a mirarlo.\n\nSalió ayer.')
 })
 
-test('generateObject can use tools before answering', async () => {
-	const claude = createAnthropic({ apiKey: 'test-key', fetch: fetchSequence(asks(text('Lo busco.'), call('a')), answers('{"id":"7"}')) })
+test('generateObject can use tools before answering, and ignores a comment before the JSON', async () => {
+	const claude = createAnthropic({ apiKey: 'test-key', fetch: fetchSequence(asks(text('Lo busco.'), call('a')), () => anthropicMessage([text('Listo.'), text('{"id":"7"}')])) })
 
 	const { value } = await claude.generateObject({ messages, schema: orderInput, tools: [orderTool()] })
 

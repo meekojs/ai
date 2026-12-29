@@ -9,7 +9,7 @@ import { strictJsonSchema } from './json-schema'
 import { toApiMessages } from './prompt'
 import { runTools } from './tools'
 import { canceled, requestMessage } from './transport'
-import { answerOf, replayable, sourcesOf } from './turn'
+import { answerOf, lastTextOf, replayable, sourcesOf } from './turn'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
 
 /** Modelo por defecto. */
@@ -72,8 +72,8 @@ export interface AnthropicOptions {
 	/** Modelo por defecto. */
 	readonly model?: string
 	/**
-	 * Recibe los fallos de tu propio código durante una respuesta (una herramienta, `onRound`), que ni el
-	 * modelo ni el navegador ven. Por defecto, `console.error`.
+	 * Recibe los fallos de tu propio código que no llegan a quien llama: los de una herramienta y, en
+	 * `stream`, los de `onRound`. Por defecto, `console.error`.
 	 */
 	readonly onError?: (error: unknown) => void
 	/** Milisegundos sin recibir nada de Anthropic antes de dar la conexión por perdida. Por defecto, 5 minutos. */
@@ -85,7 +85,7 @@ export interface ChatRound {
 	readonly model: string
 	/** Número de la vuelta, desde 1. */
 	readonly round: number
-	/** Consumo de esta vuelta. */
+	/** Consumo de esta vuelta, con los intentos que hubo que repetir. */
 	readonly usage: ChatUsage
 }
 
@@ -105,7 +105,7 @@ export interface ChatRequest {
 	readonly messages: readonly PromptMessage[]
 	readonly model?: string
 	/**
-	 * Se llama tras cada vuelta, también si la respuesta acaba en error por su contenido. Sirve para apuntar
+	 * Se llama tras cada vuelta con respuesta, aunque sea un rechazo o venga cortada; no si la petición falla. Sirve para apuntar
 	 * el consumo y para cortar por coste: con `'stop'`, la siguiente vuelta es la última.
 	 */
 	readonly onRound?: (round: ChatRound) => 'stop' | Promise<'stop' | undefined | void> | undefined | void
@@ -189,7 +189,11 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		timeout: integerOption('timeout', options.timeout ?? DEFAULT_TIMEOUT, 1, MAX_TIMEOUT),
 	}
 
-	const report = options.onError ?? ((error: unknown) => console.error('[@meekojs/ai]', error))
+	const onError = options.onError ?? ((error: unknown) => console.error('[@meekojs/ai]', error))
+	/** Avisa de un fallo del código propio. Si el aviso falla, la respuesta sigue. */
+	const report = (error: unknown): void => {
+		void (async () => onError(error))().catch(() => {})
+	}
 
 	/** Emite el texto de la respuesta según llega y devuelve el resultado completo, tras las vueltas que hagan falta. */
 	async function* respond(chat: ChatRequest, live: boolean, format?: object): AsyncGenerator<string, ChatResult, undefined> {
@@ -221,9 +225,22 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		let last = false
 		for (let round = 1; ; round++) {
 			last ||= round >= maxRounds
-			const message: ModelMessage = yield* separate(requestMessage(route, { ...request, ...(container ? { container } : {}), ...(last && tools.length > 0 ? { tool_choice: { type: 'none' } } : {}) }, { live, signal }))
+			const closing = last && tools.length > 0
+			const message: ModelMessage = yield* separate(
+				requestMessage(
+					route,
+					{
+						...request,
+						...(container ? { container } : {}),
+						...(closing ? { tool_choice: { type: 'none' } } : {}),
+						// Changing `tool_choice` leaves the cached conversation unusable: saving it again would only cost more.
+						...(closing && round > 1 ? { cache_control: undefined } : {}),
+					},
+					{ live, signal },
+				),
+			)
 			const content = replayable(message.content)
-			const spent = usageOf(message.usage)
+			const spent = [message.usage, ...message.discarded].map(usageOf).reduce(addUsage)
 			turn.push(...content)
 			usage = addUsage(usage, spent)
 			container = message.container ?? container
@@ -231,9 +248,11 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 			// Any other reason may leave a call cut halfway: running it is not safe.
 			const calls = message.stopReason === 'tool_use' ? content.filter(({ type }) => type === 'tool_use') : []
 			if (last || (calls.length === 0 && message.stopReason !== 'pause_turn')) {
-				return { model: message.model, sources: sourcesOf(turn), stopReason: stopReasonOf(message.stopReason), text: answerOf(turn), usage }
+				return { model: message.model, sources: sourcesOf(turn), stopReason: stopReasonOf(message.stopReason), text: format ? lastTextOf(turn) : answerOf(turn), usage }
 			}
 			last = decision === 'stop'
+			// Before running anything: a tool may charge or send, and nobody is waiting for the answer anymore.
+			if (signal.aborted) throw canceled()
 			messages.push({ content, role: 'assistant' })
 			if (calls.length === 0) continue
 			messages.push({ content: await unlessCanceled(runTools(calls, tools, { signal }, report), signal), role: 'user' })

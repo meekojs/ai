@@ -29,6 +29,8 @@ export interface ContentBlock {
 
 /** Mensaje completo del modelo, ya reunido a partir de sus eventos. */
 export interface ModelMessage {
+	/** Consumo de los intentos que no sirvieron y se repitieron: también se pagan. */
+	readonly discarded: readonly ModelMessage['usage'][]
 	/** Contenedor de Anthropic donde se ejecutó código, para seguir en el mismo. */
 	readonly container?: string
 	readonly content: readonly ContentBlock[]
@@ -87,6 +89,7 @@ export type MessagePiece = null | string
  */
 export async function* requestMessage(transport: Transport, body: Readonly<Record<string, unknown>>, { live, signal }: RequestOptions): AsyncGenerator<MessagePiece, ModelMessage, undefined> {
 	const payload = JSON.stringify({ ...body, stream: true })
+	const discarded: ModelMessage['usage'][] = []
 	for (let retry = 0; ; retry++) {
 		const message: MessageDraft = { content: [], inputs: new Map(), model: '', stopReason: null, usage: {} }
 		let shown = false
@@ -95,8 +98,9 @@ export async function* requestMessage(transport: Transport, body: Readonly<Recor
 				shown ||= piece !== null
 				yield piece
 			}
-			return message
+			return { ...message, discarded }
 		} catch (error) {
+			discarded.push(message.usage)
 			if (!(error instanceof AiError) || !error.retryable || retry >= transport.maxRetries || (live && shown)) throw error
 			const delay = error.retryAfter ?? Math.min(FIRST_RETRY_DELAY * 2 ** retry, MAX_RETRY_DELAY) * (1 - Math.random() / 4)
 			if (delay > MAX_RETRY_AFTER) throw error

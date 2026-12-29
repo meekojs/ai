@@ -77,7 +77,7 @@ const chat = useChat({ api: '/api/chat' })
   - `fallback`: activo en los modelos que lo aceptan; si el modelo rechaza la petición, la repite otro. Con `generateObject`, un rechazo a mitad de la respuesta puede llegar sin repetir.
   - `cache`: caché de prompts, `'5m'` o `'1h'` (ver abajo).
   - `maxRetries` (2) y `timeout` (5 minutos sin recibir nada, no de duración total; déjalo por encima de 30 segundos, lo que puede callar Anthropic mientras piensa).
-  - `onError`: recibe los fallos de tus herramientas y de `onRound` (por defecto, `console.error`).
+  - `onError`: recibe los fallos de tus herramientas y, en `stream`, los de `onRound`, que en `generate` se lanzan (por defecto, `console.error`).
   - `baseUrl` y `fetch`.
 - `claude.generate(request)`: respuesta completa, `{ text, stopReason, sources, model, usage }`. Lanza `AiError`.
 - `claude.generateObject({ schema, ...request })`: respuesta con la forma de un esquema, ya validada, `{ value, sources, model, usage }` (ver abajo).
@@ -166,14 +166,14 @@ const { text } = await claude.generate({ messages, tools: [findOrder] })
 ```
 
 - **Permisos**: el modelo decide la entrada, y puede influirle un texto de terceros. Comprueba dentro de `run` qué puede ver o hacer quien pregunta, igual que en una ruta.
-- `run` devuelve un texto o cualquier valor que se pueda pasar a JSON, y el modelo lo lee entero: devuelve solo lo necesario.
+- `run` devuelve un texto o un valor que se pueda pasar a JSON (un `Map` o unos bytes, no), y el modelo lo lee entero: devuelve solo lo necesario.
 - El mensaje de un `ToolError` le llega al modelo, para que corrija o lo explique. De cualquier otro error solo sabe que hubo un fallo, y el detalle va a `onError`.
 - El esquema se convierte en modo estricto, así que rigen los límites de «Salida estructurada». `strict: false` lo envía sin convertir. La entrada se valida siempre.
 - En `stream`, el texto de antes y de después de una herramienta llega separado por una línea en blanco. `text` trae solo la respuesta final.
 
 ### Límite de vueltas y de coste
 
-Cada vuelta es una petición y se paga. `maxRounds` (8) las limita: en la última el modelo ya no puede usar herramientas y responde con lo que tenga. `onRound` se llama tras cada una con su `usage` y su `model`: apunta ahí el consumo, y devuelve `'stop'` para que la siguiente sea la última.
+Cada vuelta es una petición y se paga. `maxRounds` (8) las limita: en la última el modelo ya no puede usar herramientas y responde con lo que tenga. `onRound` se llama tras cada una con su `usage` y su `model`: apunta ahí el consumo, y devuelve `'stop'` para que la siguiente sea la última. Incluye los intentos repetidos; si la petición falla del todo, `onRound` no se llama y ese consumo solo se ve en la consola de Anthropic.
 
 ```ts
 let spent = 0
@@ -198,13 +198,15 @@ const { sources, text } = await claude.generate({ messages, tools: [webSearch({ 
 Las ejecuta Anthropic. Las dos aceptan `maxUses`, `allowedDomains` o `blockedDomains`; `webSearch`, además, `location`, y `webFetch`, `maxContentTokens` y `citations`.
 
 - Cada búsqueda se paga aparte de los tokens (`usage.webSearches`), y lo leído cuenta como entrada: pon `maxUses`.
-- `sources` son las páginas que cita la respuesta y las que abrió `webFetch`. Anthropic exige enseñar las citas a tus usuarios. En `stream` llegan con el evento `done`; `useChat` todavía no las guarda.
+- `sources` son las páginas que cita la respuesta y las que abrió `webFetch`. Anthropic exige enseñar las citas a tus usuarios. En `stream` llegan con el evento `done`; `useChat` todavía no las guarda. En `generateObject` el JSON no lleva citas: si necesitas las páginas, pídelas en el esquema.
 - Una página puede llevar instrucciones para el modelo. Si la conversación tiene datos privados o herramientas que cambian algo, limita `allowedDomains`.
 - Con un modelo anterior a Claude 4.6, con Haiku 4.5 o con retención cero, usa `filter: false`.
 
 ## Caché de prompts
 
 `cache: '5m'` guarda las instrucciones (`system`) y la conversación, y la siguiente petición que empiece igual las lee a una fracción del precio. Guardar cuesta algo más que enviar, y con `'1h'` el doble: actívala cuando el principio se repita, y pon lo que cambia al final. Los principios muy cortos no se guardan. `usage.cacheReadTokens` dice si funciona.
+
+Con herramientas, la vuelta que cierra por `maxRounds` o por `'stop'` no puede leer la conversación guardada, solo las instrucciones: deja margen para que no sea lo habitual.
 
 ## Texto no confiable
 

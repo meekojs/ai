@@ -34,6 +34,11 @@ export function answerOf(turn: readonly ContentBlock[]): string {
 	return answer
 }
 
+/** El último texto: con un esquema, el JSON. Los anteriores pueden ser comentarios, aunque no haya una herramienta en medio. */
+export function lastTextOf(turn: readonly ContentBlock[]): string {
+	return String(turn.findLast(({ text, type }) => type === 'text' && text)?.text ?? '')
+}
+
 /** Las páginas en las que se apoya la respuesta, sin repetir: las que cita y las que abrió enteras. */
 export function sourcesOf(turn: readonly ContentBlock[]): readonly ChatSource[] {
 	const sources = new Map<string, ChatSource>()
