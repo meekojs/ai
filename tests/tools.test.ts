@@ -272,6 +272,43 @@ test('a stream separates the text before and after a tool', async () => {
 	assert.equal(shown, 'Voy a mirarlo.\n\nSalió ayer.')
 })
 
+test('a stream announces the tools that ask for it and shows their data while they run', async () => {
+	let release = () => {}
+	const shown = new Promise<void>((resolve) => (release = resolve))
+	const order = defineTool({
+		announce: 'Buscando el pedido…',
+		description: 'Busca un pedido.',
+		input: orderInput,
+		name: 'find_order',
+		run: async ({ id }, { emit }) => {
+			emit({ order: id })
+			// It only ends if the page got the data before the result.
+			await shown
+			return 'Enviado'
+		},
+	})
+	const search = { id: 's', input: { query: 'x' }, name: 'web_search', type: 'server_tool_use' }
+	const claude = createAnthropic({ apiKey: 'test-key', fetch: fetchSequence(asks(search, call('a')), answers()) })
+	const events = []
+	for await (const event of claude.stream({ messages, tools: [order, webSearch({ announce: { step: 'web' } })] })) {
+		events.push(event.type === 'data' ? event.data : event.type)
+		if (event.type === 'data' && (event.data as { order?: string }).order) release()
+	}
+
+	assert.deepEqual(events, [{ step: 'web' }, 'Buscando el pedido…', { order: '7' }, 'text', 'done'])
+})
+
+test('data that cannot reach the browser fails where it is sent', async () => {
+	const errors: unknown[] = []
+	const tools = [orderTool((_input, { emit }) => emit(() => {}))]
+	const { fetch, result } = ask([asks(call('a')), answers()], { tools }, { onError: (error) => errors.push(error) })
+	await result
+
+	assert.equal((lastContent(fetch, 1) as { is_error?: boolean }[])[0]!.is_error, true)
+	assert.ok(errors[0] instanceof TypeError)
+	assert.throws(() => webSearch({ announce: () => {} }), TypeError)
+})
+
 test('generateObject can use tools before answering, and ignores a comment before the JSON', async () => {
 	const claude = createAnthropic({ apiKey: 'test-key', fetch: fetchSequence(asks(text('Lo busco.'), call('a')), () => anthropicMessage([text('Listo.'), text('{"id":"7"}')])) })
 
@@ -302,8 +339,9 @@ describe('web tools', () => {
 	test('the answer lists once each page it cites or opened, and counts the searches', async () => {
 		const cited = { title: 'Precios', type: 'web_search_result_location', url: 'https://example.com/precios' }
 		const opened = { content: { content: { title: 'Envíos', type: 'document' }, type: 'web_fetch_result', url: 'https://example.com/envios' }, tool_use_id: 's', type: 'web_fetch_tool_result' }
+		const unsafe = { title: 'x', type: 'web_search_result_location', url: 'javascript:alert(1)' }
 		const failed = { content: { error_code: 'url_not_accessible', type: 'web_fetch_tool_result_error' }, tool_use_id: 't', type: 'web_fetch_tool_result' }
-		const { result } = ask([() => anthropicMessage([opened, failed, text('Cuesta 5', [cited]), text(' y tarda 2 días.', [cited])], 'end_turn', { usage: { server_tool_use: { web_search_requests: 3 } } })], {
+		const { result } = ask([() => anthropicMessage([opened, failed, text('Cuesta 5', [cited, unsafe]), text(' y tarda 2 días.', [cited])], 'end_turn', { usage: { server_tool_use: { web_search_requests: 3 } } })], {
 			tools: [webSearch(), webFetch()],
 		})
 

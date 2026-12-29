@@ -27,12 +27,19 @@ export interface UseChatOptions {
 	readonly fetch?: typeof fetch
 	/** Conversación inicial. */
 	readonly initialMessages?: readonly ChatMessage[]
+	/** Se llama con cada dato que envían tus herramientas (`emit`, `announce`). Compruébalo antes de usarlo. */
+	readonly onData?: (data: unknown) => void
 	/** Se llama al terminar cada respuesta completa. */
 	readonly onFinish?: (message: ChatMessage, stopReason: ChatStopReason) => void
 }
 
 /** Conversación con un modelo, respondida en streaming desde una ruta de tu app. */
 export interface Chat {
+	/**
+	 * Último dato que envió una herramienta (`emit`, `announce`), mientras no llegue más texto; si no, `null`.
+	 * Sirve para enseñar qué está haciendo el modelo: «Buscando el pedido…».
+	 */
+	readonly activity: ReadonlySignal<unknown>
 	readonly error: ReadonlySignal<ChatError | null>
 	/** La conversación; el último mensaje `assistant` crece mientras llega la respuesta. */
 	readonly messages: ReadonlySignal<readonly ChatMessage[]>
@@ -61,17 +68,11 @@ export function useChat(options: UseChatOptions): Chat {
 	const messages = signal<readonly ChatMessage[]>(options.initialMessages ?? [])
 	const status = signal<ChatStatus>('idle')
 	const error = signal<ChatError | null>(null)
+	const activity = signal<unknown>(null)
 	let controller: AbortController | undefined
 
 	const stop = (): void => controller?.abort()
 	onCleanup(stop)
-
-	const fail = (failure: ChatError): void => {
-		batch(() => {
-			error.value = failure
-			status.value = 'error'
-		})
-	}
 
 	async function send(text: string): Promise<void> {
 		const content = text.trim()
@@ -85,47 +86,75 @@ export function useChat(options: UseChatOptions): Chat {
 			status.value = 'streaming'
 		})
 		let reply = ''
+		// After reset(), whatever is still on its way belongs to a conversation that no longer exists.
+		const isCurrent = (): boolean => controller === current
+		const fail = (failure: ChatError): void => {
+			if (!isCurrent()) return
+			batch(() => {
+				error.value = failure
+				status.value = 'error'
+			})
+		}
 		const show = (): void => {
-			if (controller === current) messages.value = [...history, { content: reply, role: 'assistant' }]
+			batch(() => {
+				messages.value = [...history, { content: reply, role: 'assistant' }]
+				activity.value = null
+			})
 		}
 		try {
 			const response = await post(options, history, current.signal)
 			if (!response.ok || !response.body) return fail({ code: 'http', status: response.status })
 			for await (const line of readLines(response.body)) {
+				if (!isCurrent()) return
 				if (!line) continue
 				const event = JSON.parse(line) as ChatStreamEvent
-				if (event.type === 'text') {
-					reply += event.text
-					show()
-				} else if (event.type === 'error') {
-					return fail({ code: event.code })
-				} else {
-					status.value = 'idle'
-					options.onFinish?.({ content: reply, role: 'assistant' }, event.stopReason)
-					return
+				switch (event.type) {
+					case 'data':
+						activity.value = event.data
+						notify(() => options.onData?.(event.data))
+						break
+					case 'done': {
+						const message: ChatMessage = { content: reply, role: 'assistant', ...(event.sources.length > 0 ? { sources: event.sources } : {}) }
+						batch(() => {
+							if (reply) messages.value = [...history, message]
+							status.value = 'idle'
+						})
+						notify(() => options.onFinish?.(message, event.stopReason))
+						return
+					}
+					case 'error':
+						return fail({ code: event.code })
+					case 'text':
+						reply += event.text
+						show()
 				}
 			}
 			fail({ code: 'network' })
 		} catch {
 			if (current.signal.aborted) {
-				if (controller === current) status.value = 'idle'
+				if (isCurrent()) status.value = 'idle'
 				return
 			}
 			fail({ code: 'network' })
 		} finally {
-			// Una respuesta vacía no se queda en la conversación.
-			if (controller === current && !reply) messages.value = history
-			if (controller === current) controller = undefined
+			if (isCurrent()) {
+				// Una respuesta vacía no se queda en la conversación.
+				if (!reply) messages.value = history
+				activity.value = null
+				controller = undefined
+			}
 		}
 	}
 
 	return {
+		activity,
 		error,
 		messages,
 		reset() {
 			stop()
 			controller = undefined
 			batch(() => {
+				activity.value = null
 				messages.value = []
 				error.value = null
 				status.value = 'idle'
@@ -137,10 +166,20 @@ export function useChat(options: UseChatOptions): Chat {
 	}
 }
 
+/** Llama a una función de la página. Si falla, la respuesta sigue: no es un fallo de la red. */
+function notify(callback: () => void): void {
+	try {
+		callback()
+	} catch (error) {
+		console.error('[useChat]', error)
+	}
+}
+
 async function post(options: UseChatOptions, messages: readonly ChatMessage[], abort: AbortSignal): Promise<Response> {
 	const client: ReturnType<typeof createBrowserClientOptions> = options.fetch ? { fetch: options.fetch } : createBrowserClientOptions()
 	const token = typeof client.csrfToken === 'function' ? client.csrfToken() : client.csrfToken
 	const headers: Record<string, string> = { accept: CHAT_STREAM_CONTENT_TYPE, 'content-type': 'application/json', ...(token ? { 'x-meeko-csrf': token } : {}) }
 	const send = client.fetch ?? fetch
-	return send(options.api, { body: JSON.stringify({ ...options.body?.(), messages }), credentials: 'same-origin', headers, method: 'POST', signal: abort })
+	const conversation = messages.map(({ content, role }) => ({ content, role }))
+	return send(options.api, { body: JSON.stringify({ ...options.body?.(), messages: conversation }), credentials: 'same-origin', headers, method: 'POST', signal: abort })
 }

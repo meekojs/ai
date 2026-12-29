@@ -13,12 +13,19 @@ const MAX_INPUT_ISSUES = 10
 
 /** Lo que recibe una herramienta además de su entrada. */
 export interface ToolContext {
+	/**
+	 * Envía un dato al navegador en el acto, sin que lo lea el modelo: un aviso de progreso o un resultado
+	 * que enseñar. Tiene que poder pasar a JSON. Solo llega en `stream`; en lo demás no hace nada.
+	 */
+	readonly emit: (data: unknown) => void
 	/** Se activa si se cancela la petición: pásala a lo que hagas dentro. */
 	readonly signal: AbortSignal
 }
 
 /** Herramienta que puede usar el modelo: las tuyas, con `defineTool`, o las de Anthropic, `webSearch` y `webFetch`. */
 export interface ChatTool {
+	/** Dato que recibe el navegador, solo en `stream`, cuando el modelo empieza a usar la herramienta. */
+	readonly announce?: unknown
 	/** Definición que recibe la API. */
 	readonly definition: Readonly<Record<string, unknown>> & { readonly name: string }
 	/** Valida la entrada, ejecuta la herramienta y devuelve el texto que lee el modelo. Las de Anthropic se ejecutan allí. */
@@ -27,6 +34,8 @@ export interface ChatTool {
 
 /** Definición de una herramienta propia. */
 export interface ToolOptions<S extends JsonSchemaSource> {
+	/** Dato que recibe el navegador en `stream` cuando el modelo empieza a usarla: «Buscando el pedido…». Sin él, no se avisa. */
+	readonly announce?: unknown
 	/** Qué hace, cuándo usarla y qué devuelve: es lo que lee el modelo para decidir. */
 	readonly description: string
 	/** Forma de la entrada. Se valida antes de cada ejecución. */
@@ -71,8 +80,9 @@ export class ToolError extends Error {
  * })
  * ```
  */
-export function defineTool<S extends JsonSchemaSource>({ description, input: schema, name, run, strict = true }: ToolOptions<S>): ChatTool {
+export function defineTool<S extends JsonSchemaSource>({ announce, description, input: schema, name, run, strict = true }: ToolOptions<S>): ChatTool {
 	return {
+		...announcing(announce),
 		definition: { description, input_schema: strict ? strictJsonSchema(schema) : jsonSchemaOf(schema), name, ...(strict ? { strict } : {}) },
 		async execute(input, context) {
 			const result = await schema['~standard'].validate(input)
@@ -87,6 +97,8 @@ export function defineTool<S extends JsonSchemaSource>({ description, input: sch
 
 /** Límites comunes de las herramientas web. */
 export interface WebToolOptions {
+	/** Dato que recibe el navegador en `stream` cuando el modelo empieza a usarla: «Buscando en la web…». Sin él, no se avisa. */
+	readonly announce?: unknown
 	/** Únicos dominios permitidos, sin `https://`; incluyen sus subdominios. No se combina con `blockedDomains`. */
 	readonly allowedDomains?: readonly string[]
 	readonly blockedDomains?: readonly string[]
@@ -115,8 +127,8 @@ export interface WebFetchOptions extends WebToolOptions {
 }
 
 /** Búsqueda web de Anthropic. Cada búsqueda se paga aparte de los tokens (`usage.webSearches`). */
-export function webSearch({ location, ...options }: WebSearchOptions = {}): ChatTool {
-	return { definition: { ...webTool(options), name: 'web_search', type: WEB_SEARCH_TOOL, ...(location ? { user_location: { ...location, type: 'approximate' } } : {}) } }
+export function webSearch({ announce, location, ...options }: WebSearchOptions = {}): ChatTool {
+	return { ...announcing(announce), definition: { ...webTool(options), name: 'web_search', type: WEB_SEARCH_TOOL, ...(location ? { user_location: { ...location, type: 'approximate' } } : {}) } }
 }
 
 /**
@@ -124,8 +136,9 @@ export function webSearch({ location, ...options }: WebSearchOptions = {}): Chat
  * conversación, pero una página puede llevar instrucciones: si la conversación tiene datos privados,
  * limita `allowedDomains`.
  */
-export function webFetch({ citations, maxContentTokens, ...options }: WebFetchOptions = {}): ChatTool {
+export function webFetch({ announce, citations, maxContentTokens, ...options }: WebFetchOptions = {}): ChatTool {
 	return {
+		...announcing(announce),
 		definition: { ...webTool(options), name: 'web_fetch', type: WEB_FETCH_TOOL, ...(citations ? { citations: { enabled: true } } : {}), ...(maxContentTokens === undefined ? {} : { max_content_tokens: maxContentTokens }) },
 	}
 }
@@ -137,6 +150,17 @@ function webTool({ allowedDomains, blockedDomains, filter = false, maxUses }: We
 		...(filter ? {} : { allowed_callers: ['direct'] }),
 		...(maxUses === undefined ? {} : { max_uses: maxUses }),
 	}
+}
+
+function announcing(announce: unknown): { announce?: unknown } {
+	return announce === undefined ? {} : { announce: eventData(announce) }
+}
+
+/** Copia un dato como llegará al navegador. Falla aquí, y no a mitad de la respuesta, si no puede pasar a JSON. */
+export function eventData(data: unknown): unknown {
+	const json = JSON.stringify(data)
+	if (json === undefined) throw new TypeError('El dato para el navegador no se puede pasar a JSON.')
+	return JSON.parse(json)
 }
 
 /** Ejecuta a la vez las llamadas de una vuelta y devuelve sus resultados, en el mismo orden. */

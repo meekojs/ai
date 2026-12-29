@@ -4,6 +4,9 @@ import type { ChatSource } from './types'
 /** Bloques que un modelo de reserva no lee: no vuelven si son anteriores al relevo. */
 const UNREADABLE_AFTER_FALLBACK: ReadonlySet<string> = new Set(['connector_text', 'redacted_thinking', 'thinking', 'tool_use'])
 
+/** Lo único que se da como fuente: la página lo pondrá en un enlace, y un `javascript:` ahí sería código. */
+const WEB_URL = /^https?:\/\//i
+
 /** Si un bloque es de una herramienta, propia o de Anthropic: su llamada o su resultado. */
 export function isToolBlock({ type }: ContentBlock): boolean {
 	return type === 'tool_use' || type === 'server_tool_use' || type.endsWith('_tool_result')
@@ -49,7 +52,7 @@ export function lastTextOf(turn: readonly ContentBlock[]): string {
 export function sourcesOf(turn: readonly ContentBlock[]): readonly ChatSource[] {
 	const sources = new Map<string, ChatSource>()
 	const add = (url: unknown, title: unknown): void => {
-		if (typeof url === 'string' && !sources.has(url)) sources.set(url, { url, ...(typeof title === 'string' && title ? { title } : {}) })
+		if (typeof url === 'string' && WEB_URL.test(url) && !sources.has(url)) sources.set(url, { url, ...(typeof title === 'string' && title ? { title } : {}) })
 	}
 	for (const block of turn) {
 		if (block.type === 'text' && Array.isArray(block.citations)) for (const { title, url } of block.citations) add(url, title)
