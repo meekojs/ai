@@ -2,7 +2,7 @@ import { createRoot } from '@meekojs/meeko'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import type { ChatMessage, ChatStopReason } from '../src/types.ts'
+import type { ChatMessage, ChatStopReason, ChatStreamEvent } from '../src/types.ts'
 import type { UseChatOptions } from '../src/use-chat.ts'
 
 import { createAnthropic } from '../src/anthropic.ts'
@@ -64,6 +64,136 @@ for (const [name, response, error] of [
 		assert.notEqual(chat.messages.value.at(-1)?.content, '', 'an empty assistant reply must not stay in the conversation')
 	})
 }
+
+/** A route whose NDJSON lines the test sends one by one. */
+function steppedRoute() {
+	let controller!: ReadableStreamDefaultController<Uint8Array>
+	const body = new ReadableStream<Uint8Array>({ start: (stream) => void (controller = stream) })
+	return {
+		close: () => controller.close(),
+		fetch: fakeFetch(() => new Response(body)),
+		async send(event: ChatStreamEvent) {
+			controller.enqueue(new TextEncoder().encode(`${JSON.stringify(event)}\n`))
+			await new Promise((resolve) => setImmediate(resolve))
+		},
+	}
+}
+
+const source = { title: 'Precios', url: 'https://example.com/precios' }
+const usage = { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 1, outputTokens: 1, webSearches: 1 }
+
+test('the sources of a reply stay in its message and are not sent back', async () => {
+	const reply = `${JSON.stringify({ text: 'Cuesta 5.', type: 'text' })}\n${JSON.stringify({ model: 'claude-test', sources: [source], stopReason: 'end', type: 'done', usage })}\n`
+	const route = fakeFetch(() => chunkedResponse([reply]))
+	const finished: ChatMessage[] = []
+	const { chat } = mountChat({ api: '/api/chat', fetch: route, onFinish: (message) => finished.push(message) })
+
+	await chat.send('¿Cuánto cuesta?')
+	await chat.send('¿Seguro?')
+
+	const answer = { content: 'Cuesta 5.', role: 'assistant', sources: [source] }
+	assert.deepEqual(chat.messages.value[1], answer)
+	assert.deepEqual(finished[0], answer)
+	assert.deepEqual(JSON.parse(String(route.calls[1]!.init.body)).messages[1], { content: 'Cuesta 5.', role: 'assistant' })
+})
+
+test('activity shows the last data until more text arrives, and onData gets them all', async () => {
+	const route = steppedRoute()
+	const received: unknown[] = []
+	const { chat } = mountChat({ api: '/api/chat', fetch: route.fetch, onData: (data) => received.push(data) })
+	const sending = chat.send('Hola')
+
+	await route.send({ data: 'Buscando…', type: 'data' })
+	assert.equal(chat.activity.value, 'Buscando…')
+	assert.equal(chat.messages.value.at(-1)?.content, '', 'data must not mix with the text')
+	await route.send({ data: { order: 7 }, type: 'data' })
+	await route.send({ text: 'Listo.', type: 'text' })
+	assert.equal(chat.activity.value, null)
+	await route.send({ data: 'Otra vez…', type: 'data' })
+	route.close()
+	await sending
+
+	assert.equal(chat.activity.value, null, 'a finished reply has no activity')
+	assert.deepEqual(received, ['Buscando…', { order: 7 }, 'Otra vez…'])
+})
+
+test('a page callback that fails does not turn a good reply into an error', async (context) => {
+	const logged = context.mock.method(console, 'error', () => {})
+	const { chat } = mountChat({
+		api: '/api/chat',
+		fetch: routeAnsweringWith(['Hola']),
+		onFinish: () => {
+			throw new Error('bug in the page')
+		},
+	})
+
+	await chat.send('Hola')
+
+	assert.equal(chat.status.value, 'idle')
+	assert.equal(logged.mock.callCount(), 1)
+})
+
+test('onFinish finds the reply already closed, so it can send another message', async () => {
+	const done = { model: 'claude-test', sources: [], stopReason: 'refusal', type: 'done', usage }
+	const route = fakeFetch(() => chunkedResponse([`${JSON.stringify({ data: 'Pensando…', type: 'data' })}\n${JSON.stringify(done)}\n`]))
+	const seen: unknown[] = []
+	let retry: Promise<void> | undefined
+	const { chat } = mountChat({
+		api: '/api/chat',
+		fetch: route,
+		onFinish: () => {
+			seen.push(chat.status.value, chat.activity.value)
+			retry ??= chat.send('Dos')
+		},
+	})
+
+	await chat.send('Uno')
+	await retry
+
+	assert.deepEqual(seen.slice(0, 2), ['idle', null])
+	assert.deepEqual(JSON.parse(String(route.calls[1]!.init.body)).messages, [
+		{ content: 'Uno', role: 'user' },
+		{ content: 'Dos', role: 'user' },
+	])
+})
+
+test('stop discards what had already arrived in the same chunk', async () => {
+	const events = [
+		{ text: 'Ho', type: 'text' },
+		{ data: 'x', type: 'data' },
+		{ text: 'la', type: 'text' },
+		{ data: 'y', type: 'data' },
+	]
+	const received: unknown[] = []
+	const { chat } = mountChat({
+		api: '/api/chat',
+		fetch: fakeFetch(() => chunkedResponse([events.map((event) => `${JSON.stringify(event)}\n`).join('')])),
+		onData: (data) => {
+			received.push(data)
+			chat.stop()
+		},
+	})
+
+	await chat.send('Hola')
+
+	assert.deepEqual(received, ['x'])
+	assert.equal(chat.messages.value.at(-1)?.content, 'Ho')
+	assert.equal(chat.status.value, 'idle')
+})
+
+test('after reset, what was still arriving does not come back to the conversation', async () => {
+	const route = steppedRoute()
+	const { chat } = mountChat({ api: '/api/chat', fetch: route.fetch })
+	const sending = chat.send('Hola')
+	await route.send({ text: 'Uno', type: 'text' })
+
+	chat.reset()
+	await route.send({ model: 'claude-test', sources: [source], stopReason: 'end', type: 'done', usage })
+	await sending
+
+	assert.deepEqual(chat.messages.value, [])
+	assert.equal(chat.status.value, 'idle')
+})
 
 test('stop keeps the text received so far and leaves the chat idle', async () => {
 	let started!: () => void

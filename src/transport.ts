@@ -76,11 +76,8 @@ export interface RequestOptions {
 	readonly signal?: AbortSignal
 }
 
-/**
- * Lo que se emite mientras llega un mensaje: su texto, o `null` cuando el modelo usa una herramienta y
- * el texto que siga ya es otro tramo.
- */
-export type MessagePiece = null | string
+/** Lo que se emite mientras llega un mensaje: su texto, o un bloque de herramienta que empieza y separa dos tramos. */
+export type MessagePiece = ContentBlock | string
 
 /**
  * Pide un mensaje, emite su texto según llega y devuelve el mensaje completo. Repite los fallos
@@ -95,7 +92,7 @@ export async function* requestMessage(transport: Transport, body: Readonly<Recor
 		let shown = false
 		try {
 			for await (const piece of receive(transport, payload, message, signal)) {
-				shown ||= piece !== null
+				shown ||= typeof piece === 'string'
 				yield piece
 			}
 			return { ...message, discarded }
@@ -179,7 +176,7 @@ function applyEvent(message: MessageDraft, { content_block: block, delta, error,
 			message.content[index] = { ...block }
 			// Another model takes over from here: it is the one that answers.
 			if (block.type === 'fallback') message.model = (block.to as undefined | { model?: string })?.model ?? message.model
-			return isToolBlock(block) ? null : undefined
+			return isToolBlock(block) ? block : undefined
 		case 'error':
 			throw streamError(error)
 		case 'message_delta':

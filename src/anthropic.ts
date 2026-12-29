@@ -7,7 +7,7 @@ import type { ChatSource, ChatStopReason, ChatStreamEvent, ChatUsage } from './t
 import { AiError } from './errors'
 import { strictJsonSchema } from './json-schema'
 import { toApiMessages } from './prompt'
-import { runTools } from './tools'
+import { eventData, runTools } from './tools'
 import { canceled, requestMessage } from './transport'
 import { answerOf, hasPendingServerTool, lastTextOf, replayable, sourcesOf } from './turn'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
@@ -155,6 +155,9 @@ export interface ChatStream extends AsyncIterable<ChatStreamEvent> {
 	toResponse(init?: ResponseInit): Response
 }
 
+/** Lo que emite una respuesta mientras llega: texto, o un dato para el navegador. */
+type ReplyPiece = string | { readonly data: unknown }
+
 /** Cliente de Claude. */
 export interface AnthropicClient {
 	/** Pide una respuesta completa. Lanza `AiError` si falla. */
@@ -198,7 +201,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 	}
 
 	/** Emite el texto de la respuesta según llega y devuelve el resultado completo, tras las vueltas que hagan falta. */
-	async function* respond(chat: ChatRequest, live: boolean, format?: object): AsyncGenerator<string, ChatResult, undefined> {
+	async function* respond(chat: ChatRequest, live: boolean, format?: object): AsyncGenerator<ReplyPiece, ChatResult, undefined> {
 		const { maxRounds = DEFAULT_MAX_ROUNDS, signal = new AbortController().signal, tools = [] } = chat
 		integerOption('maxRounds', maxRounds, 1)
 		const model = chat.model ?? options.model ?? DEFAULT_ANTHROPIC_MODEL
@@ -220,7 +223,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 			...(tools.length > 0 ? { tools: tools.map(({ definition }) => definition) } : {}),
 		}
 		const route = fallback ? { ...transport, headers: { ...headers, 'anthropic-beta': FALLBACK_BETA } } : transport
-		const separate = paragraphSeparator()
+		const present = piecePresenter(tools)
 		const turn: ContentBlock[] = []
 		let usage = NO_USAGE
 		let container: string | undefined
@@ -228,7 +231,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		for (let round = 1; ; round++) {
 			last ||= round >= maxRounds
 			const closing = last && tools.length > 0
-			const message: ModelMessage = yield* separate(
+			const message: ModelMessage = yield* present(
 				requestMessage(
 					route,
 					{
@@ -257,7 +260,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 			if (signal.aborted) throw canceled()
 			messages.push({ content, role: 'assistant' })
 			if (calls.length === 0) continue
-			const results = await unlessCanceled(runTools(calls, tools, { signal }, report), signal)
+			const results = yield* withEvents((emit) => unlessCanceled(runTools(calls, tools, { emit, signal }, report), signal), report)
 			last ||= round + 1 >= maxRounds
 			messages.push({ content: last && !hasPendingServerTool(content) ? [...results, { text: CLOSING_NOTE, type: 'text' }] : results, role: 'user' })
 		}
@@ -274,7 +277,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		},
 		stream(chat) {
 			let consumed = false
-			const start = (live: boolean, signal = chat.signal): AsyncGenerator<string, ChatResult, undefined> => {
+			const start = (live: boolean, signal = chat.signal): AsyncGenerator<ReplyPiece, ChatResult, undefined> => {
 				if (consumed) throw new Error('Una respuesta en streaming sólo se puede leer una vez.')
 				consumed = true
 				return respond({ ...chat, signal }, live)
@@ -284,7 +287,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 				try {
 					let step = await response.next()
 					while (!step.done) {
-						yield { text: step.value, type: 'text' }
+						yield typeof step.value === 'string' ? { text: step.value, type: 'text' } : { data: step.value.data, type: 'data' }
 						step = await response.next()
 					}
 					const { model, sources, stopReason, usage } = step.value
@@ -338,7 +341,7 @@ function integerOption(name: string, value: number, min: number, max = Number.MA
 }
 
 /** Agota una respuesta cuyo texto no se enseña según llega y devuelve su resultado. */
-async function finish(response: AsyncGenerator<string, ChatResult, undefined>): Promise<ChatResult> {
+async function finish(response: AsyncGenerator<ReplyPiece, ChatResult, undefined>): Promise<ChatResult> {
 	let step = await response.next()
 	while (!step.done) step = await response.next()
 	return step.value
@@ -378,28 +381,60 @@ export function chatStreamResponse(events: AsyncIterable<ChatStreamEvent>, init:
 }
 
 /**
- * Separa con una línea en blanco el texto de antes y de después de una herramienta, que si no llegarían
- * pegados («Voy a mirarlo.Tu pedido salió ayer»). Recuerda lo emitido de una vuelta a otra.
+ * Prepara lo que se emite de cada vuelta. Avisa de las herramientas que lo piden y separa con una línea en
+ * blanco el texto de antes y de después, que si no llegaría pegado («Voy a mirarlo.Tu pedido salió ayer»).
+ * Recuerda lo emitido de una vuelta a otra.
  */
-function paragraphSeparator(): (pieces: AsyncGenerator<MessagePiece, ModelMessage, undefined>) => AsyncGenerator<string, ModelMessage, undefined> {
+function piecePresenter(tools: readonly ChatTool[]): (pieces: AsyncGenerator<MessagePiece, ModelMessage, undefined>) => AsyncGenerator<ReplyPiece, ModelMessage, undefined> {
 	let started = false
 	let pending = false
 	return async function* (pieces) {
 		try {
 			let step = await pieces.next()
 			for (; !step.done; step = await pieces.next()) {
-				if (step.value === null) {
-					pending = started
+				const piece = step.value
+				if (typeof piece === 'string') {
+					yield pending ? `\n\n${piece}` : piece
+					started = true
+					pending = false
 					continue
 				}
-				yield pending ? `\n\n${step.value}` : step.value
-				started = true
-				pending = false
+				pending = started
+				const announce = tools.find(({ definition }) => definition.name === piece.name)?.announce
+				if (announce !== undefined) yield { data: announce }
 			}
 			return step.value
 		} finally {
 			await pieces.return(undefined as never)
 		}
+	}
+}
+
+/** Espera un trabajo y emite mientras tanto lo que envíe. Lo que envíe después de terminar se pierde. */
+async function* withEvents<T>(work: (emit: (data: unknown) => void) => Promise<T>, report: (error: unknown) => void): AsyncGenerator<{ readonly data: unknown }, T, undefined> {
+	const queue: { data: unknown }[] = []
+	let done = false
+	let wake = (): void => {}
+	const emit = (data: unknown): void => {
+		if (done) return
+		try {
+			queue.push({ data: eventData(data) })
+			wake()
+		} catch (error) {
+			// Not the tool's failure: told so, the model might repeat a charge that did go through.
+			report(error)
+		}
+	}
+	const result = work(emit).finally(() => {
+		done = true
+		wake()
+	})
+	// If the reader leaves while an event is being shown, nobody awaits it anymore.
+	result.catch(() => {})
+	for (;;) {
+		while (queue.length > 0) yield queue.shift()!
+		if (done) return result
+		await new Promise<void>((resolve) => (wake = resolve))
 	}
 }
 

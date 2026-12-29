@@ -62,7 +62,7 @@ export default defineApiRoute({
 import { useChat } from '@meekojs/ai'
 
 const chat = useChat({ api: '/api/chat' })
-// chat.messages, chat.status ('idle' | 'streaming' | 'error'), chat.error
+// chat.messages, chat.status ('idle' | 'streaming' | 'error'), chat.error, chat.activity
 // chat.send(texto), chat.stop(), chat.reset()
 ```
 
@@ -100,7 +100,7 @@ Los fallos pasajeros (límites de uso, sobrecarga, cortes de red) se repiten sol
 
 ### `@meekojs/ai`
 
-- `useChat({ api, body?, initialMessages?, onFinish?, fetch? })`.
+- `useChat({ api, body?, initialMessages?, onData?, onFinish?, fetch? })`.
 
 ## Imágenes y documentos
 
@@ -171,6 +171,30 @@ const { text } = await claude.generate({ messages, tools: [findOrder] })
 - El esquema se convierte en modo estricto, así que rigen los límites de «Salida estructurada». `strict: false` lo envía sin convertir. La entrada se valida siempre.
 - En `stream`, el texto de antes y de después de una herramienta llega separado por una línea en blanco. `text` trae solo la respuesta final.
 
+### Avisos en el chat
+
+Mientras se ejecuta una herramienta no llega texto y el chat parece parado. Hay dos formas de contar qué pasa, solo en `stream` y siempre porque tú lo pides:
+
+- `announce`: un dato que llega al navegador cuando el modelo empieza a usar la herramienta. Vale también para `webSearch` y `webFetch`.
+- `emit(data)`, dentro de `run`: cualquier dato, cuando quieras. El modelo no lo lee.
+
+```ts
+const findOrder = defineTool({
+	announce: 'Buscando el pedido…',
+	// name, description, input…
+	run: async ({ id }, { emit, signal }) => {
+		const order = await orders.find(id, { customer: user.id, signal })
+		if (!order) throw new ToolError('No hay ningún pedido con ese número.')
+		emit({ card: 'order', id: order.id, status: order.status })
+		return order
+	},
+})
+```
+
+En la página, `chat.activity.value` es el último dato mientras no llegue más texto, y después `null`: sirve para el aviso de progreso. Para no perder ninguno, como una tarjeta con el pedido, usa `onData`. Son datos de tu servidor sin tipo: compruébalos antes de usarlos. Lo que emitas lo ve el visitante.
+
+`chat.messages.value` trae en cada respuesta sus `sources`, si las hay. No se envían de vuelta a tu ruta; si guardas la conversación, guárdalas desde `onFinish`.
+
 ### Límite de vueltas y de coste
 
 Cada vuelta es una petición y se paga. `maxRounds` (8) las limita: en la última el modelo ya no puede usar herramientas y responde con lo que tenga. `onRound` se llama tras cada una con su `usage` y su `model`: apunta ahí el consumo, y devuelve `'stop'` para que la siguiente sea la última. Incluye los intentos repetidos; si la petición falla del todo, `onRound` no se llama y ese consumo solo se ve en la consola de Anthropic.
@@ -198,7 +222,7 @@ const { sources, text } = await claude.generate({ messages, tools: [webSearch({ 
 Las ejecuta Anthropic. Las dos aceptan `maxUses`, `allowedDomains` o `blockedDomains`; `webSearch`, además, `location`, y `webFetch`, `maxContentTokens` y `citations`.
 
 - Cada búsqueda se paga aparte de los tokens (`usage.webSearches`), y lo leído cuenta como entrada: pon `maxUses`.
-- `sources` son las páginas que cita la respuesta y las que abrió `webFetch`. Anthropic exige enseñar las citas a tus usuarios. En `stream` llegan con el evento `done`; `useChat` todavía no las guarda. En `generateObject` el JSON no lleva citas: si necesitas las páginas, pídelas en el esquema.
+- `sources` son las páginas que cita la respuesta y las que abrió `webFetch`. Anthropic exige enseñar las citas a tus usuarios. En `stream` llegan con el evento `done`, y `useChat` las deja en `sources` del mensaje. En `generateObject` el JSON no lleva citas: si necesitas las páginas, pídelas en el esquema.
 - Una página puede llevar instrucciones para el modelo. Si la conversación tiene datos privados o herramientas que cambian algo, limita `allowedDomains`.
 - `filter: true` deja que el modelo filtre con código lo que encuentra antes de leerlo. Puede ahorrar tokens en búsquedas largas, pero con Haiku 5.5 gastó más búsquedas y no citó ninguna página, así que `sources` llegó vacío. Exige Claude 4.6 o posterior y no vale con retención cero.
 

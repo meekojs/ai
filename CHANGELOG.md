@@ -11,3 +11,5 @@
 - El modelo por defecto es `claude-opus-5-6`.
 - Herramientas con `defineTool`, en `generate`, `generateObject` y `stream`, con límite de vueltas (`maxRounds`) y corte por coste (`onRound`).
 - Búsqueda y lectura de páginas web con `webSearch` y `webFetch`, y las páginas usadas en `sources`.
+- `useChat` guarda en cada mensaje sus fuentes (`sources`) y muestra los datos de tus herramientas (`emit`, `announce`) en `activity` y `onData`.
+- Si `onFinish` falla, `useChat` ya no da la respuesta por perdida, y `reset()` descarta lo que aún estaba llegando.

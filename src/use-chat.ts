@@ -3,7 +3,7 @@ import type { ReadonlySignal } from '@meekojs/meeko'
 import { batch, onCleanup, signal } from '@meekojs/meeko'
 import { createBrowserClientOptions } from '@meekojs/meeko/framework'
 
-import type { ChatErrorCode, ChatMessage, ChatStopReason, ChatStreamEvent } from './types'
+import type { ChatErrorCode, ChatMessage, ChatSource, ChatStopReason, ChatStreamEvent } from './types'
 
 import { readLines } from './lines'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
@@ -27,12 +27,19 @@ export interface UseChatOptions {
 	readonly fetch?: typeof fetch
 	/** Conversación inicial. */
 	readonly initialMessages?: readonly ChatMessage[]
+	/** Se llama con cada dato que envían tus herramientas (`emit`, `announce`). Compruébalo antes de usarlo. */
+	readonly onData?: (data: unknown) => void
 	/** Se llama al terminar cada respuesta completa. */
 	readonly onFinish?: (message: ChatMessage, stopReason: ChatStopReason) => void
 }
 
 /** Conversación con un modelo, respondida en streaming desde una ruta de tu app. */
 export interface Chat {
+	/**
+	 * Último dato que envió una herramienta (`emit`, `announce`), mientras no llegue más texto; si no, `null`.
+	 * Sirve para enseñar qué está haciendo el modelo: «Buscando el pedido…».
+	 */
+	readonly activity: ReadonlySignal<unknown>
 	readonly error: ReadonlySignal<ChatError | null>
 	/** La conversación; el último mensaje `assistant` crece mientras llega la respuesta. */
 	readonly messages: ReadonlySignal<readonly ChatMessage[]>
@@ -61,17 +68,11 @@ export function useChat(options: UseChatOptions): Chat {
 	const messages = signal<readonly ChatMessage[]>(options.initialMessages ?? [])
 	const status = signal<ChatStatus>('idle')
 	const error = signal<ChatError | null>(null)
+	const activity = signal<unknown>(null)
 	let controller: AbortController | undefined
 
 	const stop = (): void => controller?.abort()
 	onCleanup(stop)
-
-	const fail = (failure: ChatError): void => {
-		batch(() => {
-			error.value = failure
-			status.value = 'error'
-		})
-	}
 
 	async function send(text: string): Promise<void> {
 		const content = text.trim()
@@ -85,47 +86,64 @@ export function useChat(options: UseChatOptions): Chat {
 			status.value = 'streaming'
 		})
 		let reply = ''
-		const show = (): void => {
-			if (controller === current) messages.value = [...history, { content: reply, role: 'assistant' }]
+		/** Cierra la respuesta de una vez: quien lo vea, o envíe otro mensaje al verlo, encuentra ya todo en su sitio. */
+		const settle = (failure: ChatError | null, sources: readonly ChatSource[] = []): ChatMessage => {
+			const message: ChatMessage = { content: reply, role: 'assistant', ...(sources.length > 0 ? { sources } : {}) }
+			// After reset(), what was still arriving belongs to a conversation that no longer exists.
+			if (controller !== current) return message
+			controller = undefined
+			batch(() => {
+				// Una respuesta vacía no se queda en la conversación.
+				messages.value = reply ? [...history, message] : history
+				activity.value = null
+				error.value = failure
+				status.value = failure ? 'error' : 'idle'
+			})
+			return message
 		}
 		try {
 			const response = await post(options, history, current.signal)
-			if (!response.ok || !response.body) return fail({ code: 'http', status: response.status })
+			if (!response.ok || !response.body) return void settle({ code: 'http', status: response.status })
 			for await (const line of readLines(response.body)) {
+				// One chunk may bring several events: those after stop() or reset() do not count.
+				if (current.signal.aborted) break
 				if (!line) continue
 				const event = JSON.parse(line) as ChatStreamEvent
-				if (event.type === 'text') {
-					reply += event.text
-					show()
-				} else if (event.type === 'error') {
-					return fail({ code: event.code })
-				} else {
-					status.value = 'idle'
-					options.onFinish?.({ content: reply, role: 'assistant' }, event.stopReason)
-					return
+				switch (event.type) {
+					case 'data':
+						activity.value = event.data
+						notify(() => options.onData?.(event.data))
+						break
+					case 'done': {
+						const message = settle(null, event.sources)
+						notify(() => options.onFinish?.(message, event.stopReason))
+						return
+					}
+					case 'error':
+						return void settle({ code: event.code })
+					case 'text':
+						reply += event.text
+						batch(() => {
+							messages.value = [...history, { content: reply, role: 'assistant' }]
+							activity.value = null
+						})
 				}
 			}
-			fail({ code: 'network' })
+			settle(current.signal.aborted ? null : { code: 'network' })
 		} catch {
-			if (current.signal.aborted) {
-				if (controller === current) status.value = 'idle'
-				return
-			}
-			fail({ code: 'network' })
-		} finally {
-			// Una respuesta vacía no se queda en la conversación.
-			if (controller === current && !reply) messages.value = history
-			if (controller === current) controller = undefined
+			settle(current.signal.aborted ? null : { code: 'network' })
 		}
 	}
 
 	return {
+		activity,
 		error,
 		messages,
 		reset() {
 			stop()
 			controller = undefined
 			batch(() => {
+				activity.value = null
 				messages.value = []
 				error.value = null
 				status.value = 'idle'
@@ -137,10 +155,16 @@ export function useChat(options: UseChatOptions): Chat {
 	}
 }
 
+/** Llama a una función de la página, que puede ser asíncrona. Si falla, la respuesta sigue: no es un fallo de la red. */
+function notify(callback: () => unknown): void {
+	void (async () => callback())().catch((error: unknown) => console.error('[useChat]', error))
+}
+
 async function post(options: UseChatOptions, messages: readonly ChatMessage[], abort: AbortSignal): Promise<Response> {
 	const client: ReturnType<typeof createBrowserClientOptions> = options.fetch ? { fetch: options.fetch } : createBrowserClientOptions()
 	const token = typeof client.csrfToken === 'function' ? client.csrfToken() : client.csrfToken
 	const headers: Record<string, string> = { accept: CHAT_STREAM_CONTENT_TYPE, 'content-type': 'application/json', ...(token ? { 'x-meeko-csrf': token } : {}) }
 	const send = client.fetch ?? fetch
-	return send(options.api, { body: JSON.stringify({ ...options.body?.(), messages }), credentials: 'same-origin', headers, method: 'POST', signal: abort })
+	const conversation = messages.map(({ content, role }) => ({ content, role }))
+	return send(options.api, { body: JSON.stringify({ ...options.body?.(), messages: conversation }), credentials: 'same-origin', headers, method: 'POST', signal: abort })
 }
