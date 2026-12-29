@@ -9,7 +9,7 @@ import { strictJsonSchema } from './json-schema'
 import { toApiMessages } from './prompt'
 import { runTools } from './tools'
 import { canceled, requestMessage } from './transport'
-import { answerOf, lastTextOf, replayable, sourcesOf } from './turn'
+import { answerOf, hasPendingServerTool, lastTextOf, replayable, sourcesOf } from './turn'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
 
 /** Modelo por defecto. */
@@ -20,6 +20,8 @@ export const DEFAULT_MAX_TOKENS = 16_000
 export const DEFAULT_MAX_ROUNDS = 8
 const DEFAULT_MAX_RETRIES = 2
 const DEFAULT_TIMEOUT = 5 * 60_000
+/** Acompaña a los últimos resultados: sin este aviso, el modelo intenta seguir usando herramientas y divaga. */
+const CLOSING_NOTE = 'Ya no puedes usar más herramientas. Responde ahora, en el idioma del usuario, con lo que has averiguado, y di lo que te haya faltado.'
 /** Lo que admite `setTimeout`: con más, se dispara en el acto. */
 const MAX_TIMEOUT = 2 ** 31 - 1
 const DEFAULT_BASE_URL = 'https://api.anthropic.com'
@@ -255,7 +257,9 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 			if (signal.aborted) throw canceled()
 			messages.push({ content, role: 'assistant' })
 			if (calls.length === 0) continue
-			messages.push({ content: await unlessCanceled(runTools(calls, tools, { signal }, report), signal), role: 'user' })
+			const results = await unlessCanceled(runTools(calls, tools, { signal }, report), signal)
+			last ||= round + 1 >= maxRounds
+			messages.push({ content: last && !hasPendingServerTool(content) ? [...results, { text: CLOSING_NOTE, type: 'text' }] : results, role: 'user' })
 		}
 	}
 

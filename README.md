@@ -200,7 +200,7 @@ Las ejecuta Anthropic. Las dos aceptan `maxUses`, `allowedDomains` o `blockedDom
 - Cada búsqueda se paga aparte de los tokens (`usage.webSearches`), y lo leído cuenta como entrada: pon `maxUses`.
 - `sources` son las páginas que cita la respuesta y las que abrió `webFetch`. Anthropic exige enseñar las citas a tus usuarios. En `stream` llegan con el evento `done`; `useChat` todavía no las guarda. En `generateObject` el JSON no lleva citas: si necesitas las páginas, pídelas en el esquema.
 - Una página puede llevar instrucciones para el modelo. Si la conversación tiene datos privados o herramientas que cambian algo, limita `allowedDomains`.
-- Con un modelo anterior a Claude 4.6, con Haiku 4.5 o con retención cero, usa `filter: false`.
+- `filter: true` deja que el modelo filtre con código lo que encuentra antes de leerlo. Puede ahorrar tokens en búsquedas largas, pero con Haiku 5.5 gastó más búsquedas y no citó ninguna página, así que `sources` llegó vacío. Exige Claude 4.6 o posterior y no vale con retención cero.
 
 ## Caché de prompts
 
