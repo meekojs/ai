@@ -180,6 +180,13 @@ describe('limits', () => {
 		assert.deepEqual(sentBody(fetch, 1).tool_choice, { type: 'none' })
 	})
 
+	test('a maxRounds that would not limit anything is rejected before asking', async () => {
+		const { fetch, result } = ask([asks(call('a'))], { maxRounds: Number.NaN })
+
+		await assert.rejects(result, RangeError)
+		assert.equal(fetch.calls.length, 0)
+	})
+
 	test('onRound sees each round and can make the next one the last', async () => {
 		const rounds: ChatRound[] = []
 		const { fetch, result } = ask([asks(call('a')), answers()], {

@@ -20,6 +20,8 @@ export const DEFAULT_MAX_TOKENS = 16_000
 export const DEFAULT_MAX_ROUNDS = 8
 const DEFAULT_MAX_RETRIES = 2
 const DEFAULT_TIMEOUT = 5 * 60_000
+/** Lo que admite `setTimeout`: con más, se dispara en el acto. */
+const MAX_TIMEOUT = 2 ** 31 - 1
 const DEFAULT_BASE_URL = 'https://api.anthropic.com'
 const API_VERSION = '2026-10-21'
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01'
@@ -160,7 +162,7 @@ export interface AnthropicClient {
 	 * modelo la rechaza (`refusal`), si no cabe (`max_tokens`) o si no cumple el esquema (`invalid_output`).
 	 */
 	generateObject<S extends JsonSchemaSource>(request: ObjectRequest<S>): Promise<ObjectResult<SchemaOutput<S>>>
-	/** Pide una respuesta en streaming. La petición sale al empezar a leerla. */
+	/** Pide una respuesta en streaming. La petición sale al recorrerla o al llamar a `text()` o `toResponse()`. */
 	stream(request: ChatRequest): ChatStream
 }
 
@@ -183,8 +185,8 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		endpoint: `${(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1/messages`,
 		fetch: options.fetch ?? fetch,
 		headers,
-		maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
-		timeout: options.timeout ?? DEFAULT_TIMEOUT,
+		maxRetries: integerOption('maxRetries', options.maxRetries ?? DEFAULT_MAX_RETRIES, 0),
+		timeout: integerOption('timeout', options.timeout ?? DEFAULT_TIMEOUT, 1, MAX_TIMEOUT),
 	}
 
 	const report = options.onError ?? ((error: unknown) => console.error('[@meekojs/ai]', error))
@@ -192,6 +194,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 	/** Emite el texto de la respuesta según llega y devuelve el resultado completo, tras las vueltas que hagan falta. */
 	async function* respond(chat: ChatRequest, live: boolean, format?: object): AsyncGenerator<string, ChatResult, undefined> {
 		const { maxRounds = DEFAULT_MAX_ROUNDS, signal = new AbortController().signal, tools = [] } = chat
+		integerOption('maxRounds', maxRounds, 1)
 		const model = chat.model ?? options.model ?? DEFAULT_ANTHROPIC_MODEL
 		const effort = chat.effort ?? options.effort
 		const cache = chat.cache ?? options.cache
@@ -248,13 +251,13 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		},
 		stream(chat) {
 			let consumed = false
-			const start = (live: boolean): AsyncGenerator<string, ChatResult, undefined> => {
+			const start = (live: boolean, signal = chat.signal): AsyncGenerator<string, ChatResult, undefined> => {
 				if (consumed) throw new Error('Una respuesta en streaming sólo se puede leer una vez.')
 				consumed = true
-				return respond(chat, live)
+				return respond({ ...chat, signal }, live)
 			}
-			const events = async function* (): AsyncGenerator<ChatStreamEvent, void, undefined> {
-				const response = start(true)
+			const read = async function* (signal: AbortSignal): AsyncGenerator<ChatStreamEvent, void, undefined> {
+				const response = start(true, signal)
 				try {
 					let step = await response.next()
 					while (!step.done) {
@@ -267,8 +270,23 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 					if (!(error instanceof AiError)) report(error)
 					yield { code: error instanceof AiError ? error.code : 'provider', type: 'error' }
 				} finally {
-					// Leaving halfway cancels the request: an abandoned answer is paid too.
 					await response.return(undefined as never)
+				}
+			}
+			const events = (): AsyncIterableIterator<ChatStreamEvent> => {
+				const leaving = new AbortController()
+				const reading = read(chat.signal ? AbortSignal.any([chat.signal, leaving.signal]) : leaving.signal)
+				return {
+					[Symbol.asyncIterator]() {
+						return this
+					},
+					next: () => reading.next(),
+					// An abandoned answer is paid too. The generator alone would only notice at the next text:
+					// its return() waits for the pending next(), and retries would go on meanwhile.
+					return() {
+						leaving.abort()
+						return reading.return()
+					},
 				}
 			}
 			return {
@@ -288,6 +306,12 @@ function unlessCanceled<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 		signal.addEventListener('abort', cancel, { once: true })
 		void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
 	})
+}
+
+/** Comprueba un límite numérico: con `NaN`, de una variable de entorno mal escrita, no limitaría nada. */
+function integerOption(name: string, value: number, min: number, max = Number.MAX_SAFE_INTEGER): number {
+	if (!Number.isInteger(value) || value < min || value > max) throw new RangeError(`${name} debe ser un entero entre ${min} y ${max}: ${value}.`)
+	return value
 }
 
 /** Agota una respuesta cuyo texto no se enseña según llega y devuelve su resultado. */

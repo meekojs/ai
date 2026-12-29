@@ -8,6 +8,8 @@ const FIRST_RETRY_DELAY = 500
 const MAX_RETRY_DELAY = 8_000
 /** Si Anthropic pide esperar más, se falla ya: quien espera la respuesta no va a aguantar tanto. */
 const MAX_RETRY_AFTER = 60_000
+/** Milisegundos de margen para que Anthropic cierre una respuesta que ya terminó. */
+const CLOSE_GRACE = 100
 
 /** Cómo se llega a la API. */
 export interface Transport {
@@ -108,25 +110,33 @@ export async function* requestMessage(transport: Transport, body: Readonly<Recor
 /** Un intento: emite el texto y va completando `message`. Al salir, por lo que sea, corta la conexión. */
 async function* receive(transport: Transport, body: string, message: MessageDraft, signal: AbortSignal | undefined): AsyncGenerator<MessagePiece, void, undefined> {
 	const connection = new AbortController()
+	let complete = false
+	let requestId: string | undefined
 	let timedOut = false
 	// While the reader is busy with the last text, the silence is not Anthropic's.
 	let waiting = true
-	const timer = setTimeout(() => {
+	let timer = setTimeout(() => {
 		if (!waiting) return
 		timedOut = true
 		connection.abort()
 	}, transport.timeout)
 	try {
 		const response = await transport.fetch(transport.endpoint, { body, headers: transport.headers, method: 'POST', signal: signal ? AbortSignal.any([signal, connection.signal]) : connection.signal })
+		requestId = response.headers.get('request-id') ?? undefined
 		if (!response.ok) throw await httpError(response)
 		if (!response.body) throw new AiError('provider', 'Anthropic respondió sin cuerpo.')
 		for await (const { data } of readServerSentEvents(response.body)) {
+			if (complete) break
 			timer.refresh()
 			const event = JSON.parse(data) as StreamEvent
 			if (event.type === 'message_stop') {
 				if (message.stopReason === 'schema_enforcement_failed') throw new AiError('invalid_output', 'La respuesta del modelo no cumple el esquema.', undefined, { retryable: true, retryAfter: 0 })
 				completeInputs(message)
-				return
+				complete = true
+				// Reading until the end lets the next request reuse the connection.
+				clearTimeout(timer)
+				timer = setTimeout(() => connection.abort(), CLOSE_GRACE)
+				continue
 			}
 			const piece = applyEvent(message, event)
 			if (piece === undefined) continue
@@ -135,17 +145,24 @@ async function* receive(transport: Transport, body: string, message: MessageDraf
 			waiting = true
 			timer.refresh()
 		}
-		throw new AiError('provider', 'La respuesta de Anthropic se cortó antes de terminar.', undefined, { retryable: true })
+		if (!complete) throw new AiError('provider', 'La respuesta de Anthropic se cortó antes de terminar.', undefined, { retryable: true })
 	} catch (error) {
+		if (complete) return
 		if (signal?.aborted) throw canceled()
-		if (timedOut) throw new AiError('network', 'Anthropic dejó de responder.', undefined, { retryable: true })
-		if (error instanceof AiError) throw error
-		if (error instanceof SyntaxError) throw new AiError('provider', 'Anthropic envió un evento que no se entiende.', undefined, { cause: error, retryable: true })
-		throw new AiError('network', 'Se perdió la conexión con Anthropic.', undefined, { cause: error, retryable: true })
+		const failure = timedOut ? new AiError('network', 'Anthropic dejó de responder.', undefined, { retryable: true }) : failureOf(error)
+		failure.requestId ??= requestId
+		throw failure
 	} finally {
 		clearTimeout(timer)
 		connection.abort()
 	}
+}
+
+/** El `AiError` de un intento fallido, sea cual sea su origen. */
+function failureOf(error: unknown): AiError {
+	if (error instanceof AiError) return error
+	if (error instanceof SyntaxError) return new AiError('provider', 'Anthropic envió un evento que no se entiende.', undefined, { cause: error, retryable: true })
+	return new AiError('network', 'Se perdió la conexión con Anthropic.', undefined, { cause: error, retryable: true })
 }
 
 /** Aplica un evento al mensaje y devuelve lo que hay que emitir, si trae algo. */

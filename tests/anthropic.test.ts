@@ -124,6 +124,12 @@ for (const [name, messages] of [
 	['a conversation that starts with the assistant', [{ content: 'Hola', role: 'assistant' }]],
 	['a blank message', [{ content: '  ', role: 'user' }]],
 	['an unknown role', [{ content: 'Hola', role: 'system' }]],
+	['an empty message', [{ content: 'Hola', role: 'user' }, null]],
+	['a part that is not one', [{ content: [null], role: 'user' }]],
+	['a text part without text', [{ content: [{ type: 'text' }], role: 'user' }]],
+	['a document without text', [{ content: [{ type: 'document' }], role: 'user' }]],
+	['an image without data', [{ content: [{ mediaType: 'image/png', type: 'image' }], role: 'user' }]],
+	['an image format that Claude does not read', [{ content: [{ data: 'cG5n', mediaType: 'image/svg+xml', type: 'image' }], role: 'user' }]],
 	['a message without parts', [{ content: [], role: 'user' }]],
 	['an unknown part', [{ content: [{ type: 'video' }], role: 'user' }]],
 	[
@@ -152,7 +158,7 @@ test('images and documents reach Anthropic in its format', async () => {
 		messages: [
 			{
 				content: [
-					{ data: new TextEncoder().encode('png'), mediaType: 'image/png', type: 'image' },
+					{ data: new TextEncoder().encode('png'), mediaType: 'image/png', type: 'image', url: undefined },
 					{ type: 'image', url: 'https://example.com/a.png' },
 					{ data: 'cGRm', title: 'Factura', type: 'pdf' },
 					{ type: 'pdf', url: 'https://example.com/a.pdf' },
@@ -184,6 +190,15 @@ test('cache marks the instructions and the conversation, and the request overrid
 	assert.deepEqual(sentBody(fetch).cache_control, mark)
 	assert.deepEqual(sentBody(fetch).system, [{ cache_control: mark, text: 'Sé breve.', type: 'text' }])
 })
+
+for (const [name, options] of [
+	['maxRetries that is not a number', { maxRetries: Number.NaN }],
+	['a timeout that would expire at once', { timeout: Infinity }],
+] as const) {
+	test(`${name} is rejected when the client is created`, () => {
+		assert.throws(() => createAnthropic({ apiKey: 'test-key', ...options }), RangeError)
+	})
+}
 
 test('without a key it fails when created, not on the first request', () => {
 	const saved = process.env.ANTHROPIC_API_KEY
