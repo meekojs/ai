@@ -32,8 +32,47 @@ export function anthropicStream(parts: readonly string[], stopReason = 'end_turn
 	])
 }
 
+/** The events of one block: `content` as it starts and its deltas. */
+function blockEvents(index: number, block: AnthropicEvent, deltas: readonly AnthropicEvent[] = []): AnthropicEvent[] {
+	return [
+		{ content_block: block, index, type: 'content_block_start' },
+		...deltas.map((delta) => ({ delta, index, type: 'content_block_delta' })),
+		{ index, type: 'content_block_stop' },
+	]
+}
+
+/** A response with whole blocks, written the way the API streams them: text, thinking and inputs arrive in deltas. */
+export function anthropicMessage(blocks: readonly AnthropicEvent[], stopReason = 'end_turn', message: Record<string, unknown> = {}): Response {
+	const events = blocks.flatMap((block, index) => {
+		if (block.type === 'text') {
+			const citations = (block.citations as undefined | unknown[]) ?? []
+			return blockEvents(index, { text: '', type: 'text' }, [{ text: block.text, type: 'text_delta' }, ...citations.map((citation) => ({ citation, type: 'citations_delta' }))])
+		}
+		if (block.type === 'thinking') return blockEvents(index, { signature: '', thinking: '', type: 'thinking' }, [{ signature: block.signature, type: 'signature_delta' }])
+		if (block.type === 'tool_use' || block.type === 'server_tool_use') {
+			const json = JSON.stringify(block.input)
+			// The API cuts the input anywhere, and sends an empty one as an empty string.
+			const parts = json === '{}' ? [''] : [json.slice(0, 3), json.slice(3)]
+			return blockEvents(
+				index,
+				{ ...block, input: {} },
+				parts.map((part) => ({ partial_json: part, type: 'input_json_delta' })),
+			)
+		}
+		return blockEvents(index, block)
+	})
+	return chunkedResponse([
+		serverSentEvents([
+			{ message: { model: 'claude-test', usage: { input_tokens: 10, output_tokens: 1 }, ...message }, type: 'message_start' },
+			...events,
+			{ delta: { stop_reason: stopReason }, type: 'message_delta', usage: { output_tokens: 5 } },
+			{ type: 'message_stop' },
+		]),
+	])
+}
+
 /** The usage that {@link anthropicStream} reports. */
-export const streamUsage = { cacheReadTokens: 90, cacheWriteTokens: 5, inputTokens: 12, outputTokens: 7 }
+export const streamUsage = { cacheReadTokens: 90, cacheWriteTokens: 5, inputTokens: 12, outputTokens: 7, webSearches: 0 }
 
 /** An HTTP error of Anthropic. `retry-after: 0` makes a retry immediate. */
 export function anthropicError(status: number, type: string, headers: Record<string, string> = { 'retry-after': '0' }, details?: object): Response {

@@ -2,6 +2,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 
 import { AiError, httpError, streamError } from './errors'
 import { readServerSentEvents } from './lines'
+import { isToolBlock } from './turn'
 
 const FIRST_RETRY_DELAY = 500
 const MAX_RETRY_DELAY = 8_000
@@ -26,6 +27,8 @@ export interface ContentBlock {
 
 /** Mensaje completo del modelo, ya reunido a partir de sus eventos. */
 export interface ModelMessage {
+	/** Contenedor de Anthropic donde se ejecutó código, para seguir en el mismo. */
+	readonly container?: string
 	readonly content: readonly ContentBlock[]
 	readonly model: string
 	readonly stopReason: null | string
@@ -34,18 +37,30 @@ export interface ModelMessage {
 }
 
 interface MessageDraft {
+	container?: string
 	content: { [field: string]: unknown; type: string }[]
+	/** Entradas de herramientas a medio recibir, por la posición de su bloque. */
+	inputs: Map<number, string>
 	model: string
 	stopReason: null | string
 	usage: Record<string, unknown>
 }
 
+interface ContentDelta {
+	readonly citation?: unknown
+	readonly partial_json?: string
+	readonly signature?: string
+	readonly text?: string
+	readonly thinking?: string
+	readonly type?: string
+}
+
 interface StreamEvent {
 	readonly content_block?: ContentBlock
-	readonly delta?: { readonly stop_reason?: null | string; readonly text?: string; readonly type?: string }
+	readonly delta?: ContentDelta & { readonly container?: { readonly id?: string } | null; readonly stop_reason?: null | string }
 	readonly error?: { readonly message?: string; readonly type?: string }
 	readonly index?: number
-	readonly message?: { readonly model?: string; readonly usage?: Record<string, unknown> }
+	readonly message?: { readonly container?: { readonly id?: string } | null; readonly model?: string; readonly usage?: Record<string, unknown> }
 	readonly type: string
 	readonly usage?: Record<string, unknown>
 }
@@ -58,19 +73,25 @@ export interface RequestOptions {
 }
 
 /**
+ * Lo que se emite mientras llega un mensaje: su texto, o `null` cuando el modelo usa una herramienta y
+ * el texto que siga ya es otro tramo.
+ */
+export type MessagePiece = null | string
+
+/**
  * Pide un mensaje, emite su texto según llega y devuelve el mensaje completo. Repite los fallos
  * pasajeros con espera creciente. Siempre en streaming: una respuesta larga no deja la conexión
  * callada y el tiempo límite mide silencio, no duración.
  */
-export async function* requestMessage(transport: Transport, body: Readonly<Record<string, unknown>>, { live, signal }: RequestOptions): AsyncGenerator<string, ModelMessage, undefined> {
+export async function* requestMessage(transport: Transport, body: Readonly<Record<string, unknown>>, { live, signal }: RequestOptions): AsyncGenerator<MessagePiece, ModelMessage, undefined> {
 	const payload = JSON.stringify({ ...body, stream: true })
 	for (let retry = 0; ; retry++) {
-		const message: MessageDraft = { content: [], model: '', stopReason: null, usage: {} }
+		const message: MessageDraft = { content: [], inputs: new Map(), model: '', stopReason: null, usage: {} }
 		let shown = false
 		try {
-			for await (const text of receive(transport, payload, message, signal)) {
-				shown = true
-				yield text
+			for await (const piece of receive(transport, payload, message, signal)) {
+				shown ||= piece !== null
+				yield piece
 			}
 			return message
 		} catch (error) {
@@ -85,7 +106,7 @@ export async function* requestMessage(transport: Transport, body: Readonly<Recor
 }
 
 /** Un intento: emite el texto y va completando `message`. Al salir, por lo que sea, corta la conexión. */
-async function* receive(transport: Transport, body: string, message: MessageDraft, signal: AbortSignal | undefined): AsyncGenerator<string, void, undefined> {
+async function* receive(transport: Transport, body: string, message: MessageDraft, signal: AbortSignal | undefined): AsyncGenerator<MessagePiece, void, undefined> {
 	const connection = new AbortController()
 	let timedOut = false
 	// While the reader is busy with the last text, the silence is not Anthropic's.
@@ -104,12 +125,13 @@ async function* receive(transport: Transport, body: string, message: MessageDraf
 			const event = JSON.parse(data) as StreamEvent
 			if (event.type === 'message_stop') {
 				if (message.stopReason === 'schema_enforcement_failed') throw new AiError('invalid_output', 'La respuesta del modelo no cumple el esquema.', undefined, { retryable: true, retryAfter: 0 })
+				completeInputs(message)
 				return
 			}
-			const text = applyEvent(message, event)
-			if (!text) continue
+			const piece = applyEvent(message, event)
+			if (piece === undefined) continue
 			waiting = false
-			yield text
+			yield piece
 			waiting = true
 			timer.refresh()
 		}
@@ -126,34 +148,60 @@ async function* receive(transport: Transport, body: string, message: MessageDraf
 	}
 }
 
-/** Aplica un evento al mensaje y devuelve el texto nuevo, si lo trae. */
-function applyEvent(message: MessageDraft, event: StreamEvent): string | undefined {
-	const { delta, index = 0 } = event
-	switch (event.type) {
-		case 'content_block_delta': {
-			if (delta?.type !== 'text_delta' || !delta.text) return
-			const block = (message.content[index] ??= { type: 'text' })
-			block.text = `${block.text ?? ''}${delta.text}`
-			return delta.text
-		}
+/** Aplica un evento al mensaje y devuelve lo que hay que emitir, si trae algo. */
+function applyEvent(message: MessageDraft, { content_block: block, delta, error, index = 0, message: start, type, usage }: StreamEvent): MessagePiece | undefined {
+	switch (type) {
+		case 'content_block_delta':
+			return delta && applyDelta(message, index, delta)
 		case 'content_block_start':
-			if (event.content_block) message.content[index] = { ...event.content_block }
+			if (!block) return
+			message.content[index] = { ...block }
 			// Another model takes over from here: it is the one that answers.
-			if (event.content_block?.type === 'fallback') message.model = (event.content_block.to as undefined | { model?: string })?.model ?? message.model
-			return
+			if (block.type === 'fallback') message.model = (block.to as undefined | { model?: string })?.model ?? message.model
+			return isToolBlock(block) ? null : undefined
 		case 'error':
-			throw streamError(event.error)
+			throw streamError(error)
 		case 'message_delta':
+			message.container = delta?.container?.id ?? message.container
 			message.stopReason = delta?.stop_reason ?? message.stopReason
 			// The counts are cumulative, and the ones that did not change may be missing or null.
-			for (const [name, count] of Object.entries(event.usage ?? {})) if (count !== null) message.usage[name] = count
+			for (const [name, count] of Object.entries(usage ?? {})) if (count !== null) message.usage[name] = count
 			return
 		case 'message_start':
-			message.model = event.message?.model ?? ''
-			message.usage = { ...event.message?.usage }
+			message.container = start?.container?.id
+			message.model = start?.model ?? ''
+			message.usage = { ...start?.usage }
 	}
 }
 
-function canceled(): AiError {
+/** Añade un fragmento a su bloque. Todos se conservan: el bloque puede tener que volver entero en la vuelta siguiente. */
+function applyDelta(message: MessageDraft, index: number, delta: ContentDelta): string | undefined {
+	const block = (message.content[index] ??= { type: 'text' })
+	switch (delta.type) {
+		case 'citations_delta':
+			block.citations = [...((block.citations as null | unknown[] | undefined) ?? []), delta.citation]
+			return
+		case 'input_json_delta':
+			message.inputs.set(index, (message.inputs.get(index) ?? '') + (delta.partial_json ?? ''))
+			return
+		case 'signature_delta':
+			block.signature = delta.signature
+			return
+		case 'text_delta':
+			block.text = `${block.text ?? ''}${delta.text ?? ''}`
+			return delta.text || undefined
+		case 'thinking_delta':
+			block.thinking = `${block.thinking ?? ''}${delta.thinking ?? ''}`
+	}
+}
+
+/** Lee las entradas de las herramientas. Solo si la conversación sigue: en otro caso pueden venir cortadas y no se usan. */
+function completeInputs({ content, inputs, stopReason }: MessageDraft): void {
+	if (stopReason !== 'tool_use' && stopReason !== 'pause_turn') return
+	for (const [index, json] of inputs) if (json) content[index]!.input = JSON.parse(json)
+}
+
+/** El error de una petición que canceló quien la hizo. */
+export function canceled(): AiError {
 	return new AiError('aborted', 'La petición se canceló.')
 }

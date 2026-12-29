@@ -26,7 +26,7 @@ test('generateObject sends the strict schema and returns the validated value', a
 
 	const result = await createAnthropic({ apiKey: 'test-key', effort: 'low', fetch }).generateObject({ messages, schema: receipt })
 
-	assert.deepEqual(result, { model: 'claude-test', usage: streamUsage, value: { total: 12 } })
+	assert.deepEqual(result, { model: 'claude-test', sources: [], usage: streamUsage, value: { total: 12 } })
 	assert.deepEqual(sentBody(fetch).output_config, {
 		effort: 'low',
 		format: { schema: { additionalProperties: false, properties: { total: { description: '{minimum: 1}', type: 'number' } }, required: ['total'], type: 'object' }, type: 'json_schema' },
