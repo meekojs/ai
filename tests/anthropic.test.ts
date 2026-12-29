@@ -24,7 +24,7 @@ test('stream turns the Anthropic events into text and a final done, even when ch
 	assert.deepEqual(events, [
 		{ text: '¡Ho', type: 'text' },
 		{ text: 'la!', type: 'text' },
-		{ model: 'claude-test', stopReason: 'end', type: 'done', usage: streamUsage },
+		{ model: 'claude-test', sources: [], stopReason: 'end', type: 'done', usage: streamUsage },
 	])
 	const [{ init, url }] = fetch.calls
 	assert.equal(url, 'https://api.anthropic.com/v1/messages')
@@ -52,7 +52,7 @@ test('generate joins the text blocks and reports why the answer stopped, what it
 
 	const result = await claude.generate({ messages: conversation })
 
-	assert.deepEqual(result, { model: 'claude-haiku-5-5', stopReason: 'max_tokens', text: 'Uno dos', usage: { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 3, outputTokens: 4 } })
+	assert.deepEqual(result, { model: 'claude-haiku-5-5', sources: [], stopReason: 'max_tokens', text: 'Uno dos', usage: { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 3, outputTokens: 4, webSearches: 0 } })
 	assert.equal(sentBody(fetch).model, 'claude-haiku-5-5')
 	assert.equal(sentBody(fetch).fallbacks, undefined, 'models without fallback support must not send it')
 })
@@ -115,7 +115,7 @@ test('toResponse sends one JSON event per line for useChat', async () => {
 		.map((line) => JSON.parse(line))
 	assert.deepEqual(lines, [
 		{ text: 'Hola', type: 'text' },
-		{ model: 'claude-test', stopReason: 'end', type: 'done', usage: streamUsage },
+		{ model: 'claude-test', sources: [], stopReason: 'end', type: 'done', usage: streamUsage },
 	])
 })
 

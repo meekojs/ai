@@ -9,3 +9,5 @@
 - `usage` incluye los tokens de caché, y `model`, el modelo que respondió.
 - `AiError` añade `requestId`, `retryable`, `retryAfter` y el detalle de Anthropic en `cause`.
 - El modelo por defecto es `claude-opus-5-6`.
+- Herramientas con `defineTool`, en `generate`, `generateObject` y `stream`, con límite de vueltas (`maxRounds`) y corte por coste (`onRound`).
+- Búsqueda y lectura de páginas web con `webSearch` y `webFetch`, y las páginas usadas en `sources`.

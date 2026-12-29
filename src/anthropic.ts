@@ -1,18 +1,23 @@
 import type { JsonSchemaSource, SchemaOutput } from './json-schema'
 import type { PromptMessage } from './prompt'
-import type { ContentBlock, ModelMessage, Transport } from './transport'
-import type { ChatStopReason, ChatStreamEvent, ChatUsage } from './types'
+import type { ChatTool } from './tools'
+import type { ContentBlock, MessagePiece, ModelMessage, Transport } from './transport'
+import type { ChatSource, ChatStopReason, ChatStreamEvent, ChatUsage } from './types'
 
 import { AiError } from './errors'
 import { strictJsonSchema } from './json-schema'
 import { toApiMessages } from './prompt'
-import { requestMessage } from './transport'
+import { runTools } from './tools'
+import { canceled, requestMessage } from './transport'
+import { answerOf, lastTextOf, replayable, sourcesOf } from './turn'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
 
 /** Modelo por defecto. */
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5-6'
 /** Límite de tokens de salida por defecto de cada respuesta. */
 export const DEFAULT_MAX_TOKENS = 16_000
+/** Vueltas por defecto de una respuesta con herramientas. */
+export const DEFAULT_MAX_ROUNDS = 8
 const DEFAULT_MAX_RETRIES = 2
 const DEFAULT_TIMEOUT = 5 * 60_000
 /** Lo que admite `setTimeout`: con más, se dispara en el acto. */
@@ -66,8 +71,22 @@ export interface AnthropicOptions {
 	readonly maxTokens?: number
 	/** Modelo por defecto. */
 	readonly model?: string
+	/**
+	 * Recibe los fallos de tu propio código que no llegan a quien llama: los de una herramienta y, en
+	 * `stream`, los de `onRound`. Por defecto, `console.error`.
+	 */
+	readonly onError?: (error: unknown) => void
 	/** Milisegundos sin recibir nada de Anthropic antes de dar la conexión por perdida. Por defecto, 5 minutos. */
 	readonly timeout?: number
+}
+
+/** Una vuelta terminada: una respuesta del modelo, que pide herramientas o cierra la conversación. */
+export interface ChatRound {
+	readonly model: string
+	/** Número de la vuelta, desde 1. */
+	readonly round: number
+	/** Consumo de esta vuelta, con los intentos que hubo que repetir. */
+	readonly usage: ChatUsage
 }
 
 /** Una petición de chat. */
@@ -75,22 +94,39 @@ export interface ChatRequest {
 	/** Guarda en la caché las instrucciones y la conversación, para que la siguiente petición las reutilice. */
 	readonly cache?: CacheDuration
 	readonly effort?: AnthropicEffort
+	/**
+	 * Vueltas como máximo con `tools`: cada una es una petición, y se paga. En la última el modelo ya no
+	 * puede usar herramientas y responde con lo que tenga. Por defecto, 8.
+	 */
+	readonly maxRounds?: number
+	/** Tokens de salida de cada vuelta. */
 	readonly maxTokens?: number
 	/** La conversación: empieza por un mensaje `user`. */
 	readonly messages: readonly PromptMessage[]
 	readonly model?: string
+	/**
+	 * Se llama tras cada vuelta con respuesta, aunque sea un rechazo o venga cortada; no si la petición falla. Sirve para apuntar
+	 * el consumo y para cortar por coste: con `'stop'`, la siguiente vuelta es la última.
+	 */
+	readonly onRound?: (round: ChatRound) => 'stop' | Promise<'stop' | undefined | void> | undefined | void
 	/** Cancela la petición, por ejemplo con `request.signal` de la ruta. */
 	readonly signal?: AbortSignal
 	/** Instrucciones de sistema. */
 	readonly system?: string
+	/** Herramientas que puede usar el modelo. Mantén el orden entre peticiones: cambiarlo invalida la caché. */
+	readonly tools?: readonly ChatTool[]
 }
 
 /** Respuesta completa de `generate`. */
 export interface ChatResult {
 	/** Modelo que respondió. Puede no ser el pedido, si otro repitió la petición (`fallback`). */
 	readonly model: string
+	/** Páginas que cita la respuesta o que abrió `webFetch`. Enséñalas junto al texto. */
+	readonly sources: readonly ChatSource[]
 	readonly stopReason: ChatStopReason
+	/** La respuesta. Con herramientas, sin los comentarios anteriores a la última. */
 	readonly text: string
+	/** Consumo de todas las vueltas. */
 	readonly usage: ChatUsage
 }
 
@@ -103,6 +139,7 @@ export interface ObjectRequest<S extends JsonSchemaSource> extends ChatRequest {
 /** Respuesta de `generateObject`. */
 export interface ObjectResult<T> {
 	readonly model: string
+	readonly sources: readonly ChatSource[]
 	readonly usage: ChatUsage
 	/** La respuesta, ya validada con el esquema. */
 	readonly value: T
@@ -152,35 +189,84 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		timeout: integerOption('timeout', options.timeout ?? DEFAULT_TIMEOUT, 1, MAX_TIMEOUT),
 	}
 
-	/** Emite el texto de la respuesta según llega y devuelve el resultado completo. */
+	const onError = options.onError ?? ((error: unknown) => console.error('[@meekojs/ai]', error))
+	/** Avisa de un fallo del código propio. Si el aviso falla, la respuesta sigue. */
+	const report = (error: unknown): void => {
+		void (async () => onError(error))().catch(() => {})
+	}
+
+	/** Emite el texto de la respuesta según llega y devuelve el resultado completo, tras las vueltas que hagan falta. */
 	async function* respond(chat: ChatRequest, live: boolean, format?: object): AsyncGenerator<string, ChatResult, undefined> {
+		const { maxRounds = DEFAULT_MAX_ROUNDS, signal = new AbortController().signal, tools = [] } = chat
+		integerOption('maxRounds', maxRounds, 1)
 		const model = chat.model ?? options.model ?? DEFAULT_ANTHROPIC_MODEL
 		const effort = chat.effort ?? options.effort
 		const cache = chat.cache ?? options.cache
 		const cacheControl = cache && { cache_control: { ttl: cache, type: 'ephemeral' } }
 		const fallback = options.fallback !== false && MODELS_WITH_FALLBACK.has(model)
-		const body = {
+		const messages = toApiMessages(chat.messages)
+		const request = {
 			max_tokens: chat.maxTokens ?? options.maxTokens ?? DEFAULT_MAX_TOKENS,
-			messages: toApiMessages(chat.messages),
+			// The conversation only grows: the API rejects one whose earlier messages, tools or instructions change.
+			messages,
 			model,
 			// The conversation gets its own breakpoint; this one lets other conversations reuse the instructions.
 			...(chat.system ? { system: cacheControl ? [{ ...cacheControl, text: chat.system, type: 'text' }] : chat.system } : {}),
 			...cacheControl,
 			...(effort || format ? { output_config: { ...(effort ? { effort } : {}), ...(format ? { format } : {}) } } : {}),
 			...(fallback ? { fallbacks: 'default' } : {}),
+			...(tools.length > 0 ? { tools: tools.map(({ definition }) => definition) } : {}),
 		}
-		const message = yield* requestMessage(fallback ? { ...transport, headers: { ...headers, 'anthropic-beta': FALLBACK_BETA } } : transport, body, { live, signal: chat.signal })
-		return { model: message.model, stopReason: stopReasonOf(message.stopReason), text: textOf(message.content), usage: usageOf(message.usage) }
+		const route = fallback ? { ...transport, headers: { ...headers, 'anthropic-beta': FALLBACK_BETA } } : transport
+		const separate = paragraphSeparator()
+		const turn: ContentBlock[] = []
+		let usage = NO_USAGE
+		let container: string | undefined
+		let last = false
+		for (let round = 1; ; round++) {
+			last ||= round >= maxRounds
+			const closing = last && tools.length > 0
+			const message: ModelMessage = yield* separate(
+				requestMessage(
+					route,
+					{
+						...request,
+						...(container ? { container } : {}),
+						...(closing ? { tool_choice: { type: 'none' } } : {}),
+						// Changing `tool_choice` leaves the cached conversation unusable: saving it again would only cost more.
+						...(closing && round > 1 ? { cache_control: undefined } : {}),
+					},
+					{ live, signal },
+				),
+			)
+			const content = replayable(message.content)
+			const spent = [message.usage, ...message.discarded].map(usageOf).reduce(addUsage)
+			turn.push(...content)
+			usage = addUsage(usage, spent)
+			container = message.container ?? container
+			const decision: 'stop' | undefined | void = await chat.onRound?.({ model: message.model, round, usage: spent })
+			// Any other reason may leave a call cut halfway: running it is not safe.
+			const calls = message.stopReason === 'tool_use' ? content.filter(({ type }) => type === 'tool_use') : []
+			if (last || (calls.length === 0 && message.stopReason !== 'pause_turn')) {
+				return { model: message.model, sources: sourcesOf(turn), stopReason: stopReasonOf(message.stopReason), text: format ? lastTextOf(turn) : answerOf(turn), usage }
+			}
+			last = decision === 'stop'
+			// Before running anything: a tool may charge or send, and nobody is waiting for the answer anymore.
+			if (signal.aborted) throw canceled()
+			messages.push({ content, role: 'assistant' })
+			if (calls.length === 0) continue
+			messages.push({ content: await unlessCanceled(runTools(calls, tools, { signal }, report), signal), role: 'user' })
+		}
 	}
 
 	return {
 		generate: (chat) => finish(respond(chat, false)),
 		async generateObject({ schema, ...chat }) {
-			const { model, stopReason, text, usage } = await finish(respond(chat, false, { schema: strictJsonSchema(schema), type: 'json_schema' }))
+			const { model, sources, stopReason, text, usage } = await finish(respond(chat, false, { schema: strictJsonSchema(schema), type: 'json_schema' }))
 			if (stopReason === 'refusal') throw new AiError('refusal', 'El modelo rechazó la petición.')
 			if (stopReason === 'max_tokens') throw new AiError('max_tokens', 'La respuesta no cupo en maxTokens.')
 			if (stopReason !== 'end') throw new AiError('provider', 'El modelo no terminó la respuesta.')
-			return { model, usage, value: await parseObject(schema, text) }
+			return { model, sources, usage, value: await parseObject(schema, text) }
 		},
 		stream(chat) {
 			let consumed = false
@@ -197,9 +283,10 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 						yield { text: step.value, type: 'text' }
 						step = await response.next()
 					}
-					const { model, stopReason, usage } = step.value
-					yield { model, stopReason, type: 'done', usage }
+					const { model, sources, stopReason, usage } = step.value
+					yield { model, sources, stopReason, type: 'done', usage }
 				} catch (error) {
+					if (!(error instanceof AiError)) report(error)
 					yield { code: error instanceof AiError ? error.code : 'provider', type: 'error' }
 				} finally {
 					await response.return(undefined as never)
@@ -228,6 +315,16 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 			}
 		},
 	}
+}
+
+/** Espera un trabajo, o falla en cuanto se cancela la petición: una herramienta puede no atender a su señal. */
+function unlessCanceled<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+	return new Promise((resolve, reject) => {
+		const cancel = (): void => reject(canceled())
+		if (signal.aborted) cancel()
+		signal.addEventListener('abort', cancel, { once: true })
+		void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
+	})
 }
 
 /** Comprueba un límite numérico: con `NaN`, de una variable de entorno mal escrita, no limitaría nada. */
@@ -276,8 +373,30 @@ export function chatStreamResponse(events: AsyncIterable<ChatStreamEvent>, init:
 	return new Response(body, { ...init, headers })
 }
 
-function textOf(content: readonly ContentBlock[]): string {
-	return content.map((block) => (block.type === 'text' && typeof block.text === 'string' ? block.text : '')).join('')
+/**
+ * Separa con una línea en blanco el texto de antes y de después de una herramienta, que si no llegarían
+ * pegados («Voy a mirarlo.Tu pedido salió ayer»). Recuerda lo emitido de una vuelta a otra.
+ */
+function paragraphSeparator(): (pieces: AsyncGenerator<MessagePiece, ModelMessage, undefined>) => AsyncGenerator<string, ModelMessage, undefined> {
+	let started = false
+	let pending = false
+	return async function* (pieces) {
+		try {
+			let step = await pieces.next()
+			for (; !step.done; step = await pieces.next()) {
+				if (step.value === null) {
+					pending = started
+					continue
+				}
+				yield pending ? `\n\n${step.value}` : step.value
+				started = true
+				pending = false
+			}
+			return step.value
+		} finally {
+			await pieces.return(undefined as never)
+		}
+	}
 }
 
 function stopReasonOf(reason: null | string): ChatStopReason {
@@ -286,7 +405,25 @@ function stopReasonOf(reason: null | string): ChatStopReason {
 	return reason === 'refusal' ? 'refusal' : 'other'
 }
 
+const NO_USAGE: ChatUsage = { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 0, outputTokens: 0, webSearches: 0 }
+
 function usageOf(usage: ModelMessage['usage']): ChatUsage {
 	const count = (name: string): number => Number(usage[name] ?? 0)
-	return { cacheReadTokens: count('cache_read_input_tokens'), cacheWriteTokens: count('cache_creation_input_tokens'), inputTokens: count('input_tokens'), outputTokens: count('output_tokens') }
+	return {
+		cacheReadTokens: count('cache_read_input_tokens'),
+		cacheWriteTokens: count('cache_creation_input_tokens'),
+		inputTokens: count('input_tokens'),
+		outputTokens: count('output_tokens'),
+		webSearches: (usage.server_tool_use as undefined | { web_search_requests?: number })?.web_search_requests ?? 0,
+	}
+}
+
+function addUsage(a: ChatUsage, b: ChatUsage): ChatUsage {
+	return {
+		cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+		cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+		inputTokens: a.inputTokens + b.inputTokens,
+		outputTokens: a.outputTokens + b.outputTokens,
+		webSearches: a.webSearches + b.webSearches,
+	}
 }

@@ -13,9 +13,10 @@ Requiere Bun 1.5.0 y Node.js 24+: Bun instala, construye, comprueba los tipos y 
 
 ## Reglas
 
-- Dos entradas separadas: `@meekojs/ai` (navegador: `use-chat.ts`) y `@meekojs/ai/server` (`anthropic.ts`, `json-schema.ts` y `untrusted.ts`). La entrada del navegador nunca importa la del servidor: la clave de la API no puede llegar al bundle.
+- Dos entradas separadas: `@meekojs/ai` (navegador: `use-chat.ts`) y `@meekojs/ai/server` (lo que exporta `server.ts`). La entrada del navegador nunca importa la del servidor: la clave de la API no puede llegar al bundle.
 - `fetch` nativo, sin SDK ni dependencias. Sólo Anthropic.
 - Los identificadores de modelo y los parámetros de la API se comprueban en la documentación de Anthropic, no de memoria.
+- Lo que responde el modelo vuelve sin cambios en la vuelta siguiente (`replayable` en `turn.ts`): la API rechaza una conversación cuyo principio cambió.
 - Propaga la señal de cancelación hasta la petición al modelo: una respuesta abandonada también se paga.
 - TypeScript, identificadores en inglés y JSDoc público en español. Los imports relativos en `src/` no llevan `.js`. No edites `dist/`.
 - Los avisos de Dependabot no leen `bun.lock`: `audit.yml` ejecuta cada día `bun audit` y falla con una vulnerabilidad alta o crítica.

@@ -77,17 +77,18 @@ const chat = useChat({ api: '/api/chat' })
   - `fallback`: activo en los modelos que lo aceptan; si el modelo rechaza la petición, la repite otro. Con `generateObject`, un rechazo a mitad de la respuesta puede llegar sin repetir.
   - `cache`: caché de prompts, `'5m'` o `'1h'` (ver abajo).
   - `maxRetries` (2) y `timeout` (5 minutos sin recibir nada, no de duración total; déjalo por encima de 30 segundos, lo que puede callar Anthropic mientras piensa).
+  - `onError`: recibe los fallos de tus herramientas y, en `stream`, los de `onRound`, que en `generate` se lanzan (por defecto, `console.error`).
   - `baseUrl` y `fetch`.
-- `claude.generate(request)`: respuesta completa, `{ text, stopReason, model, usage }`. Lanza `AiError`.
-- `claude.generateObject({ schema, ...request })`: respuesta con la forma de un esquema, ya validada, `{ value, model, usage }` (ver abajo).
+- `claude.generate(request)`: respuesta completa, `{ text, stopReason, sources, model, usage }`. Lanza `AiError`.
+- `claude.generateObject({ schema, ...request })`: respuesta con la forma de un esquema, ya validada, `{ value, sources, model, usage }` (ver abajo).
 - `claude.stream(request)`: se recorre como eventos (`for await`), con `.text()` o con `.toResponse()`.
 - `chatStreamResponse(events, init?)`: la `Response` NDJSON que lee `useChat`, para eventos propios.
 - `strictJsonSchema(schema, { optional? })`: JSON Schema estricto para la salida estructurada y las herramientas (ver abajo).
 - `untrustedBlock(label, text)`: rodea un texto de terceros con una etiqueta única dentro de un prompt (ver abajo).
 
-`request`: `messages`, `system`, `model`, `maxTokens`, `effort`, `cache` y `signal`.
+`request`: `messages`, `system`, `model`, `maxTokens`, `effort`, `cache`, `signal` y, con herramientas, `tools`, `maxRounds` y `onRound` (ver abajo).
 
-`usage` separa la entrada en `inputTokens`, `cacheReadTokens` y `cacheWriteTokens`, porque cada una tiene su precio, y añade `outputTokens`. `model` es el que respondió, que con `fallback` puede no ser el pedido; `usage` cuenta solo su intento, no el del que rechazó.
+`usage` separa la entrada en `inputTokens`, `cacheReadTokens` y `cacheWriteTokens`, porque cada una tiene su precio, y añade `outputTokens` y `webSearches`. `model` es el que respondió, que con `fallback` puede no ser el pedido; `usage` cuenta solo su intento, no el del que rechazó.
 
 > `claude-opus-5-6` exige que la organización de Anthropic conserve los datos 30 días. Si la tuya tiene retención cero, usa `model: 'claude-opus-5-5'`.
 
@@ -143,9 +144,69 @@ El esquema se convierte con `strictJsonSchema`, que también puedes usar suelto:
 - Claude 5.5 y los anteriores admiten 16 propiedades con unión por petición, y cada opcional convertida cuenta como una.
 - Lo que no tiene equivalente (objetos de claves libres, tuplas, esquemas recursivos, `z.any()`) lanza `TypeError` con la ruta de la propiedad.
 
+## Herramientas
+
+`defineTool` declara una función que el modelo puede pedir. `generate`, `generateObject` y `stream` hacen las vueltas necesarias: validan la entrada, ejecutan a la vez las herramientas pedidas, devuelven los resultados y siguen hasta la respuesta.
+
+```ts
+import { defineTool, ToolError } from '@meekojs/ai/server'
+
+const findOrder = defineTool({
+	name: 'find_order',
+	description: 'Busca un pedido del cliente por su número y devuelve su estado.',
+	input: z.object({ id: z.string() }),
+	run: async ({ id }, { signal }) => {
+		const order = await orders.find(id, { customer: user.id, signal })
+		if (!order) throw new ToolError('No hay ningún pedido con ese número.')
+		return order
+	},
+})
+
+const { text } = await claude.generate({ messages, tools: [findOrder] })
+```
+
+- **Permisos**: el modelo decide la entrada, y puede influirle un texto de terceros. Comprueba dentro de `run` qué puede ver o hacer quien pregunta, igual que en una ruta.
+- `run` devuelve un texto o un valor que se pueda pasar a JSON (un `Map` o unos bytes, no), y el modelo lo lee entero: devuelve solo lo necesario.
+- El mensaje de un `ToolError` le llega al modelo, para que corrija o lo explique. De cualquier otro error solo sabe que hubo un fallo, y el detalle va a `onError`.
+- El esquema se convierte en modo estricto, así que rigen los límites de «Salida estructurada». `strict: false` lo envía sin convertir. La entrada se valida siempre.
+- En `stream`, el texto de antes y de después de una herramienta llega separado por una línea en blanco. `text` trae solo la respuesta final.
+
+### Límite de vueltas y de coste
+
+Cada vuelta es una petición y se paga. `maxRounds` (8) las limita: en la última el modelo ya no puede usar herramientas y responde con lo que tenga. `onRound` se llama tras cada una con su `usage` y su `model`: apunta ahí el consumo, y devuelve `'stop'` para que la siguiente sea la última. Incluye los intentos repetidos; si la petición falla del todo, `onRound` no se llama y ese consumo solo se ve en la consola de Anthropic.
+
+```ts
+let spent = 0
+await claude.generate({
+	messages,
+	tools,
+	onRound: ({ usage }) => {
+		spent += priceOf(usage)
+		if (spent > 0.05) return 'stop'
+	},
+})
+```
+
+### Web
+
+```ts
+import { webFetch, webSearch } from '@meekojs/ai/server'
+
+const { sources, text } = await claude.generate({ messages, tools: [webSearch({ maxUses: 3 }), webFetch({ maxUses: 3 })] })
+```
+
+Las ejecuta Anthropic. Las dos aceptan `maxUses`, `allowedDomains` o `blockedDomains`; `webSearch`, además, `location`, y `webFetch`, `maxContentTokens` y `citations`.
+
+- Cada búsqueda se paga aparte de los tokens (`usage.webSearches`), y lo leído cuenta como entrada: pon `maxUses`.
+- `sources` son las páginas que cita la respuesta y las que abrió `webFetch`. Anthropic exige enseñar las citas a tus usuarios. En `stream` llegan con el evento `done`; `useChat` todavía no las guarda. En `generateObject` el JSON no lleva citas: si necesitas las páginas, pídelas en el esquema.
+- Una página puede llevar instrucciones para el modelo. Si la conversación tiene datos privados o herramientas que cambian algo, limita `allowedDomains`.
+- Con un modelo anterior a Claude 4.6, con Haiku 4.5 o con retención cero, usa `filter: false`.
+
 ## Caché de prompts
 
 `cache: '5m'` guarda las instrucciones (`system`) y la conversación, y la siguiente petición que empiece igual las lee a una fracción del precio. Guardar cuesta algo más que enviar, y con `'1h'` el doble: actívala cuando el principio se repita, y pon lo que cambia al final. Los principios muy cortos no se guardan. `usage.cacheReadTokens` dice si funciona.
+
+Con herramientas, la vuelta que cierra por `maxRounds` o por `'stop'` no puede leer la conversación guardada, solo las instrucciones: deja margen para que no sea lo habitual.
 
 ## Texto no confiable
 

@@ -25,6 +25,14 @@ export interface ChatUsage {
 	/** Entrada que no pasó por la caché. */
 	readonly inputTokens: number
 	readonly outputTokens: number
+	/** Búsquedas web, que se pagan aparte de los tokens. */
+	readonly webSearches: number
+}
+
+/** Página web en la que se apoya una respuesta. */
+export interface ChatSource {
+	readonly title?: string
+	readonly url: string
 }
 
 /**
@@ -38,7 +46,7 @@ export type ChatErrorCode = 'aborted' | 'auth' | 'bad_request' | 'invalid_output
  * Evento de una respuesta en streaming. El servidor los emite en orden: varios `text` y un único
  * `done` o `error` al final.
  */
-export type ChatStreamEvent = { readonly code: ChatErrorCode; readonly type: 'error' } | { readonly model: string; readonly stopReason: ChatStopReason; readonly type: 'done'; readonly usage: ChatUsage } | { readonly text: string; readonly type: 'text' }
+export type ChatStreamEvent = { readonly code: ChatErrorCode; readonly type: 'error' } | { readonly model: string; readonly sources: readonly ChatSource[]; readonly stopReason: ChatStopReason; readonly type: 'done'; readonly usage: ChatUsage } | { readonly text: string; readonly type: 'text' }
 
 /** Tipo de contenido de la respuesta en streaming entre el servidor y `useChat`: un evento JSON por línea. */
 export const CHAT_STREAM_CONTENT_TYPE = 'application/x-ndjson; charset=utf-8'

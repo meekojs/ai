@@ -204,7 +204,7 @@ function convert(source: unknown, path: string, conversion: Conversion): JsonSch
 }
 
 /** Pide a la librería el JSON Schema de lo que el esquema acepta: lo que el modelo tiene que escribir. */
-function readJsonSchema(schema: JsonSchemaSource): unknown {
+export function jsonSchemaOf(schema: JsonSchemaSource): unknown {
 	const standard = schema['~standard'].jsonSchema
 	if (standard) return standard.input({ target: JSON_SCHEMA_TARGET })
 	if (schema.toJSONSchema) return schema.toJSONSchema({ io: 'input', target: JSON_SCHEMA_TARGET })
@@ -243,7 +243,7 @@ function readJsonSchema(schema: JsonSchemaSource): unknown {
  * ```
  */
 export function strictJsonSchema(schema: JsonSchemaSource, options: StrictJsonSchemaOptions = {}): JsonSchema {
-	const root = readJsonSchema(schema)
+	const root = jsonSchemaOf(schema)
 	if (!isObject(root)) throw unsupported('', 'acepta cualquier valor. Dale un tipo.')
 	const conversion: Conversion = { active: new Set(), converted: new Map(), optional: options.optional ?? 'nullable', root }
 	const strict = convert(root, '', conversion)
