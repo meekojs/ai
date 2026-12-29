@@ -29,24 +29,22 @@ export interface ContentBlock {
 
 /** Mensaje completo del modelo, ya reunido a partir de sus eventos. */
 export interface ModelMessage {
-	/** Consumo de los intentos que no sirvieron y se repitieron: también se pagan. */
-	readonly discarded: readonly ModelMessage['usage'][]
 	/** Contenedor de Anthropic donde se ejecutó código, para seguir en el mismo. */
 	readonly container?: string
 	readonly content: readonly ContentBlock[]
 	readonly model: string
 	readonly stopReason: null | string
-	/** Consumo con los nombres de la API. */
-	readonly usage: Readonly<Record<string, unknown>>
 }
 
-interface MessageDraft {
+/** Mensaje que está llegando, con lo recibido hasta ahora. */
+export interface MessageDraft {
 	container?: string
 	content: { [field: string]: unknown; type: string }[]
 	/** Entradas de herramientas a medio recibir, por la posición de su bloque. */
 	inputs: Map<number, string>
 	model: string
 	stopReason: null | string
+	/** Consumo con los nombres de la API. */
 	usage: Record<string, unknown>
 }
 
@@ -73,6 +71,8 @@ interface StreamEvent {
 export interface RequestOptions {
 	/** Si el texto se enseña según llega: entonces un fallo a medias no se repite, porque saldría dos veces. */
 	readonly live: boolean
+	/** Recibe cada intento cuando acaba, también si falla o se abandona: todos se pagan. */
+	readonly onAttempt: (message: MessageDraft) => void
 	readonly signal?: AbortSignal
 }
 
@@ -84,9 +84,8 @@ export type MessagePiece = ContentBlock | string
  * pasajeros con espera creciente. Siempre en streaming: una respuesta larga no deja la conexión
  * callada y el tiempo límite mide silencio, no duración.
  */
-export async function* requestMessage(transport: Transport, body: Readonly<Record<string, unknown>>, { live, signal }: RequestOptions): AsyncGenerator<MessagePiece, ModelMessage, undefined> {
+export async function* requestMessage(transport: Transport, body: Readonly<Record<string, unknown>>, { live, onAttempt, signal }: RequestOptions): AsyncGenerator<MessagePiece, ModelMessage, undefined> {
 	const payload = JSON.stringify({ ...body, stream: true })
-	const discarded: ModelMessage['usage'][] = []
 	for (let retry = 0; ; retry++) {
 		const message: MessageDraft = { content: [], inputs: new Map(), model: '', stopReason: null, usage: {} }
 		let shown = false
@@ -95,15 +94,16 @@ export async function* requestMessage(transport: Transport, body: Readonly<Recor
 				shown ||= typeof piece === 'string'
 				yield piece
 			}
-			return { ...message, discarded }
+			return message
 		} catch (error) {
-			discarded.push(message.usage)
 			if (!(error instanceof AiError) || !error.retryable || retry >= transport.maxRetries || (live && shown)) throw error
 			const delay = error.retryAfter ?? Math.min(FIRST_RETRY_DELAY * 2 ** retry, MAX_RETRY_DELAY) * (1 - Math.random() / 4)
 			if (delay > MAX_RETRY_AFTER) throw error
 			await wait(delay, undefined, { signal }).catch(() => {
 				throw canceled()
 			})
+		} finally {
+			onAttempt(message)
 		}
 	}
 }

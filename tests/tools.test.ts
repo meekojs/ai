@@ -4,11 +4,13 @@ import { describe, test } from 'node:test'
 import type { AnthropicOptions, ChatRequest, ChatRound } from '../src/anthropic.ts'
 import type { JsonSchemaSource } from '../src/json-schema.ts'
 import type { ChatTool, ToolOptions } from '../src/tools.ts'
+import type { ChatSpend } from '../src/usage.ts'
 import type { AnthropicEvent } from './helpers.ts'
 
 import { createAnthropic } from '../src/anthropic.ts'
 import { AiError } from '../src/errors.ts'
 import { defineTool, ToolError, webFetch, webSearch } from '../src/tools.ts'
+import { addUsage } from '../src/usage.ts'
 import { anthropicMessage, fetchSequence, sentBody } from './helpers.ts'
 
 const messages = [{ content: '¿Dónde está el pedido 7?', role: 'user' }] as const
@@ -231,11 +233,16 @@ describe('limits', () => {
 		assert.equal(sentBody(fetch, 1).cache_control, undefined)
 	})
 
-	test('the usage includes the attempts that had to be repeated', async () => {
+	test('onSpend reports every round and every repeated attempt, and together they are the usage of the answer', async () => {
+		const spends: ChatSpend[] = []
 		const discarded = () => anthropicMessage([text('{')], 'schema_enforcement_failed')
-		const { result } = ask([discarded, answers()], {})
+		const { result } = ask([asks(call('a')), discarded, answers()], { onSpend: (spend) => void spends.push(spend) })
 
-		assert.equal((await result).usage.inputTokens, 20)
+		const { usage } = await result
+
+		assert.equal(spends.length, 3)
+		assert.deepEqual(spends.map((spend) => spend.usage).reduce(addUsage), usage)
+		assert.equal(usage.inputTokens, 30)
 	})
 
 	test('a maxRounds that would not limit anything is rejected before asking', async () => {

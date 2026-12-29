@@ -77,7 +77,7 @@ const chat = useChat({ api: '/api/chat' })
   - `fallback`: activo en los modelos que lo aceptan; si el modelo rechaza la petición, la repite otro. Con `generateObject`, un rechazo a mitad de la respuesta puede llegar sin repetir.
   - `cache`: caché de prompts, `'5m'` o `'1h'` (ver abajo).
   - `maxRetries` (2) y `timeout` (5 minutos sin recibir nada, no de duración total; déjalo por encima de 30 segundos, lo que puede callar Anthropic mientras piensa).
-  - `onError`: recibe los fallos de tus herramientas y, en `stream`, los de `onRound`, que en `generate` se lanzan (por defecto, `console.error`).
+  - `onError`: recibe los fallos de tus herramientas, los de `onSpend` y, en `stream`, los de `onRound`, que en `generate` se lanzan (por defecto, `console.error`).
   - `baseUrl` y `fetch`.
 - `claude.generate(request)`: respuesta completa, `{ text, stopReason, sources, model, usage }`. Lanza `AiError`.
 - `claude.generateObject({ schema, ...request })`: respuesta con la forma de un esquema, ya validada, `{ value, sources, model, usage }` (ver abajo).
@@ -86,7 +86,7 @@ const chat = useChat({ api: '/api/chat' })
 - `strictJsonSchema(schema, { optional? })`: JSON Schema estricto para la salida estructurada y las herramientas (ver abajo).
 - `untrustedBlock(label, text)`: rodea un texto de terceros con una etiqueta única dentro de un prompt (ver abajo).
 
-`request`: `messages`, `system`, `model`, `maxTokens`, `effort`, `cache`, `signal` y, con herramientas, `tools`, `maxRounds` y `onRound` (ver abajo).
+`request`: `messages`, `system`, `model`, `maxTokens`, `effort`, `cache`, `signal`, `onSpend` y, con herramientas, `tools`, `maxRounds` y `onRound` (ver abajo).
 
 `usage` separa la entrada en `inputTokens`, `cacheReadTokens` y `cacheWriteTokens`, porque cada una tiene su precio, y añade `outputTokens` y `webSearches`. `model` es el que respondió, que con `fallback` puede no ser el pedido; `usage` cuenta solo su intento, no el del que rechazó.
 
@@ -195,9 +195,26 @@ En la página, `chat.activity.value` es el último dato mientras no llegue más 
 
 `chat.messages.value` trae en cada respuesta sus `sources`, si las hay. No se envían de vuelta a tu ruta; si guardas la conversación, guárdalas desde `onFinish`.
 
+### Apuntar lo gastado
+
+Una respuesta que el visitante abandona, o que se corta, también se paga. `onSpend` se llama una vez por cada petición a la API que el modelo empezó a responder, acabe como acabe: súmalas para saber lo gastado.
+
+```ts
+claude.stream({
+	messages,
+	onSpend: ({ estimated, model, usage }) => saveSpend({ estimated, model, usage }),
+	signal: request.signal,
+})
+```
+
+- Con herramientas o reintentos se llama varias veces, cada una con el `model` que respondió, porque cada uno tiene su precio.
+- `estimated` es `true` si la respuesta se cortó antes de que Anthropic diera la cuenta final. La entrada es entonces la que comunicó al empezar y la salida se calcula por el texto recibido: puede quedarse corta si el modelo razonó o buscó en la web.
+- La respuesta no la espera, y si falla, el fallo va a `onError`. Si tu plataforma apaga el proceso al responder, guarda dentro de su `waitUntil`.
+- Si se cancela antes de que el modelo empiece a responder, no hay nada que contar y no se llama.
+
 ### Límite de vueltas y de coste
 
-Cada vuelta es una petición y se paga. `maxRounds` (8) las limita: en la última el modelo ya no puede usar herramientas y responde con lo que tenga. `onRound` se llama tras cada una con su `usage` y su `model`: apunta ahí el consumo, y devuelve `'stop'` para que la siguiente sea la última. Incluye los intentos repetidos; si la petición falla del todo, `onRound` no se llama y ese consumo solo se ve en la consola de Anthropic.
+Cada vuelta es una petición y se paga. `maxRounds` (8) las limita: en la última el modelo ya no puede usar herramientas y responde con lo que tenga. `onRound` se llama tras cada una con su `usage` y su `model`: devuelve `'stop'` para que la siguiente sea la última. Incluye los intentos repetidos, pero no se llama si la petición falla: para apuntar el consumo, usa `onSpend`.
 
 ```ts
 let spent = 0

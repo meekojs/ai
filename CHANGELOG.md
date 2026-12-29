@@ -13,3 +13,4 @@
 - Búsqueda y lectura de páginas web con `webSearch` y `webFetch`, y las páginas usadas en `sources`.
 - `useChat` guarda en cada mensaje sus fuentes (`sources`) y muestra los datos de tus herramientas (`emit`, `announce`) en `activity` y `onData`.
 - Si `onFinish` falla, `useChat` ya no da la respuesta por perdida, y `reset()` descarta lo que aún estaba llegando.
+- `onSpend` informa de lo gastado en cada petición, también si la respuesta se cancela, falla o el visitante se va.
