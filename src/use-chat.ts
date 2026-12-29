@@ -3,7 +3,7 @@ import type { ReadonlySignal } from '@meekojs/meeko'
 import { batch, onCleanup, signal } from '@meekojs/meeko'
 import { createBrowserClientOptions } from '@meekojs/meeko/framework'
 
-import type { ChatErrorCode, ChatMessage, ChatStopReason, ChatStreamEvent } from './types'
+import type { ChatErrorCode, ChatMessage, ChatSource, ChatStopReason, ChatStreamEvent } from './types'
 
 import { readLines } from './lines'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
@@ -86,26 +86,27 @@ export function useChat(options: UseChatOptions): Chat {
 			status.value = 'streaming'
 		})
 		let reply = ''
-		// After reset(), whatever is still on its way belongs to a conversation that no longer exists.
-		const isCurrent = (): boolean => controller === current
-		const fail = (failure: ChatError): void => {
-			if (!isCurrent()) return
+		/** Cierra la respuesta de una vez: quien lo vea, o envíe otro mensaje al verlo, encuentra ya todo en su sitio. */
+		const settle = (failure: ChatError | null, sources: readonly ChatSource[] = []): ChatMessage => {
+			const message: ChatMessage = { content: reply, role: 'assistant', ...(sources.length > 0 ? { sources } : {}) }
+			// After reset(), what was still arriving belongs to a conversation that no longer exists.
+			if (controller !== current) return message
+			controller = undefined
 			batch(() => {
-				error.value = failure
-				status.value = 'error'
-			})
-		}
-		const show = (): void => {
-			batch(() => {
-				messages.value = [...history, { content: reply, role: 'assistant' }]
+				// Una respuesta vacía no se queda en la conversación.
+				messages.value = reply ? [...history, message] : history
 				activity.value = null
+				error.value = failure
+				status.value = failure ? 'error' : 'idle'
 			})
+			return message
 		}
 		try {
 			const response = await post(options, history, current.signal)
-			if (!response.ok || !response.body) return fail({ code: 'http', status: response.status })
+			if (!response.ok || !response.body) return void settle({ code: 'http', status: response.status })
 			for await (const line of readLines(response.body)) {
-				if (!isCurrent()) return
+				// One chunk may bring several events: those after stop() or reset() do not count.
+				if (current.signal.aborted) break
 				if (!line) continue
 				const event = JSON.parse(line) as ChatStreamEvent
 				switch (event.type) {
@@ -114,35 +115,23 @@ export function useChat(options: UseChatOptions): Chat {
 						notify(() => options.onData?.(event.data))
 						break
 					case 'done': {
-						const message: ChatMessage = { content: reply, role: 'assistant', ...(event.sources.length > 0 ? { sources: event.sources } : {}) }
-						batch(() => {
-							if (reply) messages.value = [...history, message]
-							status.value = 'idle'
-						})
+						const message = settle(null, event.sources)
 						notify(() => options.onFinish?.(message, event.stopReason))
 						return
 					}
 					case 'error':
-						return fail({ code: event.code })
+						return void settle({ code: event.code })
 					case 'text':
 						reply += event.text
-						show()
+						batch(() => {
+							messages.value = [...history, { content: reply, role: 'assistant' }]
+							activity.value = null
+						})
 				}
 			}
-			fail({ code: 'network' })
+			settle(current.signal.aborted ? null : { code: 'network' })
 		} catch {
-			if (current.signal.aborted) {
-				if (isCurrent()) status.value = 'idle'
-				return
-			}
-			fail({ code: 'network' })
-		} finally {
-			if (isCurrent()) {
-				// Una respuesta vacía no se queda en la conversación.
-				if (!reply) messages.value = history
-				activity.value = null
-				controller = undefined
-			}
+			settle(current.signal.aborted ? null : { code: 'network' })
 		}
 	}
 
@@ -166,13 +155,9 @@ export function useChat(options: UseChatOptions): Chat {
 	}
 }
 
-/** Llama a una función de la página. Si falla, la respuesta sigue: no es un fallo de la red. */
-function notify(callback: () => void): void {
-	try {
-		callback()
-	} catch (error) {
-		console.error('[useChat]', error)
-	}
+/** Llama a una función de la página, que puede ser asíncrona. Si falla, la respuesta sigue: no es un fallo de la red. */
+function notify(callback: () => unknown): void {
+	void (async () => callback())().catch((error: unknown) => console.error('[useChat]', error))
 }
 
 async function post(options: UseChatOptions, messages: readonly ChatMessage[], abort: AbortSignal): Promise<Response> {

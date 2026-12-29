@@ -260,7 +260,7 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 			if (signal.aborted) throw canceled()
 			messages.push({ content, role: 'assistant' })
 			if (calls.length === 0) continue
-			const results = yield* withEvents((emit) => unlessCanceled(runTools(calls, tools, { emit, signal }, report), signal))
+			const results = yield* withEvents((emit) => unlessCanceled(runTools(calls, tools, { emit, signal }, report), signal), report)
 			last ||= round + 1 >= maxRounds
 			messages.push({ content: last && !hasPendingServerTool(content) ? [...results, { text: CLOSING_NOTE, type: 'text' }] : results, role: 'user' })
 		}
@@ -411,14 +411,19 @@ function piecePresenter(tools: readonly ChatTool[]): (pieces: AsyncGenerator<Mes
 }
 
 /** Espera un trabajo y emite mientras tanto lo que envíe. Lo que envíe después de terminar se pierde. */
-async function* withEvents<T>(work: (emit: (data: unknown) => void) => Promise<T>): AsyncGenerator<{ readonly data: unknown }, T, undefined> {
+async function* withEvents<T>(work: (emit: (data: unknown) => void) => Promise<T>, report: (error: unknown) => void): AsyncGenerator<{ readonly data: unknown }, T, undefined> {
 	const queue: { data: unknown }[] = []
 	let done = false
 	let wake = (): void => {}
 	const emit = (data: unknown): void => {
-		const event = { data: eventData(data) }
-		if (!done) queue.push(event)
-		wake()
+		if (done) return
+		try {
+			queue.push({ data: eventData(data) })
+			wake()
+		} catch (error) {
+			// Not the tool's failure: told so, the model might repeat a charge that did go through.
+			report(error)
+		}
 	}
 	const result = work(emit).finally(() => {
 		done = true

@@ -15,7 +15,8 @@ const MAX_INPUT_ISSUES = 10
 export interface ToolContext {
 	/**
 	 * Envía un dato al navegador en el acto, sin que lo lea el modelo: un aviso de progreso o un resultado
-	 * que enseñar. Tiene que poder pasar a JSON. Solo llega en `stream`; en lo demás no hace nada.
+	 * que enseñar. Solo llega en `stream`. Un dato que no pueda pasar a JSON se pierde y avisa a `onError`:
+	 * la herramienta sigue.
 	 */
 	readonly emit: (data: unknown) => void
 	/** Se activa si se cancela la petición: pásala a lo que hagas dentro. */
@@ -156,7 +157,11 @@ function announcing(announce: unknown): { announce?: unknown } {
 	return announce === undefined ? {} : { announce: eventData(announce) }
 }
 
-/** Copia un dato como llegará al navegador. Falla aquí, y no a mitad de la respuesta, si no puede pasar a JSON. */
+/**
+ * Copia un dato como llegará al navegador.
+ *
+ * @throws {TypeError} Si no puede pasar a JSON.
+ */
 export function eventData(data: unknown): unknown {
 	const json = JSON.stringify(data)
 	if (json === undefined) throw new TypeError('El dato para el navegador no se puede pasar a JSON.')

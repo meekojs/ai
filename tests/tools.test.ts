@@ -298,13 +298,18 @@ test('a stream announces the tools that ask for it and shows their data while th
 	assert.deepEqual(events, [{ step: 'web' }, 'Buscando el pedido…', { order: '7' }, 'text', 'done'])
 })
 
-test('data that cannot reach the browser fails where it is sent', async () => {
+test('data that cannot reach the browser is reported and does not fail the tool', async () => {
 	const errors: unknown[] = []
-	const tools = [orderTool((_input, { emit }) => emit(() => {}))]
+	const tools = [
+		orderTool((_input, { emit }) => {
+			emit(() => {})
+			return 'Cobrado'
+		}),
+	]
 	const { fetch, result } = ask([asks(call('a')), answers()], { tools }, { onError: (error) => errors.push(error) })
 	await result
 
-	assert.equal((lastContent(fetch, 1) as { is_error?: boolean }[])[0]!.is_error, true)
+	assert.deepEqual(lastContent(fetch, 1), [{ content: 'Cobrado', tool_use_id: 'a', type: 'tool_result' }])
 	assert.ok(errors[0] instanceof TypeError)
 	assert.throws(() => webSearch({ announce: () => {} }), TypeError)
 })

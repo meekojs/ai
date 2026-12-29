@@ -133,6 +133,54 @@ test('a page callback that fails does not turn a good reply into an error', asyn
 	assert.equal(logged.mock.callCount(), 1)
 })
 
+test('onFinish finds the reply already closed, so it can send another message', async () => {
+	const done = { model: 'claude-test', sources: [], stopReason: 'refusal', type: 'done', usage }
+	const route = fakeFetch(() => chunkedResponse([`${JSON.stringify({ data: 'Pensando…', type: 'data' })}\n${JSON.stringify(done)}\n`]))
+	const seen: unknown[] = []
+	let retry: Promise<void> | undefined
+	const { chat } = mountChat({
+		api: '/api/chat',
+		fetch: route,
+		onFinish: () => {
+			seen.push(chat.status.value, chat.activity.value)
+			retry ??= chat.send('Dos')
+		},
+	})
+
+	await chat.send('Uno')
+	await retry
+
+	assert.deepEqual(seen.slice(0, 2), ['idle', null])
+	assert.deepEqual(JSON.parse(String(route.calls[1]!.init.body)).messages, [
+		{ content: 'Uno', role: 'user' },
+		{ content: 'Dos', role: 'user' },
+	])
+})
+
+test('stop discards what had already arrived in the same chunk', async () => {
+	const events = [
+		{ text: 'Ho', type: 'text' },
+		{ data: 'x', type: 'data' },
+		{ text: 'la', type: 'text' },
+		{ data: 'y', type: 'data' },
+	]
+	const received: unknown[] = []
+	const { chat } = mountChat({
+		api: '/api/chat',
+		fetch: fakeFetch(() => chunkedResponse([events.map((event) => `${JSON.stringify(event)}\n`).join('')])),
+		onData: (data) => {
+			received.push(data)
+			chat.stop()
+		},
+	})
+
+	await chat.send('Hola')
+
+	assert.deepEqual(received, ['x'])
+	assert.equal(chat.messages.value.at(-1)?.content, 'Ho')
+	assert.equal(chat.status.value, 'idle')
+})
+
 test('after reset, what was still arriving does not come back to the conversation', async () => {
 	const route = steppedRoute()
 	const { chat } = mountChat({ api: '/api/chat', fetch: route.fetch })
