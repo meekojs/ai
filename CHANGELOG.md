@@ -14,3 +14,5 @@
 - `useChat` guarda en cada mensaje sus fuentes (`sources`) y muestra los datos de tus herramientas (`emit`, `announce`) en `activity` y `onData`.
 - Si `onFinish` falla, `useChat` ya no da la respuesta por perdida, y `reset()` descarta lo que aún estaba llegando.
 - `onSpend` informa de lo gastado en cada petición, también si la respuesta se cancela, falla o el visitante se va.
+- Con herramientas, el modelo ya no niega haberlas usado en sus respuestas anteriores.
+- `useChat` da un error si la respuesta llega sin texto, en vez de quedarse callado.

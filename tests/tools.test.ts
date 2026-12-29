@@ -51,6 +51,18 @@ function lastContent(fetch: ReturnType<typeof fetchSequence>, index: number): un
 }
 
 describe('tool rounds', () => {
+	test('with tools, the instructions explain from the first message why earlier answers show no tool use', async () => {
+		const first = ask([answers()], { system: 'Sé breve.' })
+		const later = ask([answers()], { messages: [...messages, { content: 'En reparto.', role: 'assistant' }, { content: '¿Seguro?', role: 'user' }], system: 'Sé breve.' })
+		const plain = ask([answers()], { system: 'Sé breve.', tools: [] })
+		await Promise.all([first.result, later.result, plain.result])
+
+		const system = String(sentBody(first.fetch).system)
+		assert.match(system, /^Sé breve\.\n\n.*no las herramientas que usaste/)
+		assert.equal(sentBody(later.fetch).system, system, 'a change would discard the cached conversation')
+		assert.equal(sentBody(plain.fetch).system, 'Sé breve.')
+	})
+
 	test('the model asks, the tool runs and its result goes back with the untouched answer', async () => {
 		const inputs: unknown[] = []
 		const thinking = { signature: 'firma', thinking: '', type: 'thinking' }

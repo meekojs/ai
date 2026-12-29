@@ -133,6 +133,25 @@ test('a page callback that fails does not turn a good reply into an error', asyn
 	assert.equal(logged.mock.callCount(), 1)
 })
 
+for (const [stopReason, status, error] of [
+	['max_tokens', 'error', { code: 'max_tokens' }],
+	['refusal', 'error', { code: 'refusal' }],
+	['other', 'error', { code: 'provider' }],
+	['end', 'idle', null],
+] as const) {
+	test(`a reply without text that ends with ${stopReason} leaves the chat in ${status}`, async () => {
+		const finished: ChatStopReason[] = []
+		const done = { model: 'claude-test', sources: [], stopReason, type: 'done', usage }
+		const { chat } = mountChat({ api: '/api/chat', fetch: fakeFetch(() => chunkedResponse([`${JSON.stringify(done)}\n`])), onFinish: (_message, reason) => finished.push(reason) })
+
+		await chat.send('Hola')
+
+		assert.deepEqual({ error: chat.error.value, status: chat.status.value }, { error, status })
+		assert.deepEqual(chat.messages.value, [{ content: 'Hola', role: 'user' }])
+		assert.deepEqual(finished, [stopReason])
+	})
+}
+
 test('onFinish finds the reply already closed, so it can send another message', async () => {
 	const done = { model: 'claude-test', sources: [], stopReason: 'refusal', type: 'done', usage }
 	const route = fakeFetch(() => chunkedResponse([`${JSON.stringify({ data: 'Pensando…', type: 'data' })}\n${JSON.stringify(done)}\n`]))
@@ -150,7 +169,7 @@ test('onFinish finds the reply already closed, so it can send another message', 
 	await chat.send('Uno')
 	await retry
 
-	assert.deepEqual(seen.slice(0, 2), ['idle', null])
+	assert.deepEqual(seen.slice(0, 2), ['error', null])
 	assert.deepEqual(JSON.parse(String(route.calls[1]!.init.body)).messages, [
 		{ content: 'Uno', role: 'user' },
 		{ content: 'Dos', role: 'user' },
