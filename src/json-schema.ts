@@ -15,6 +15,9 @@ export type JsonSchemaSource = Schema<unknown, unknown> & {
 	readonly toJSONSchema?: (options: { readonly io: 'input'; readonly target: typeof JSON_SCHEMA_TARGET }) => object
 }
 
+/** Lo que devuelve un esquema al validar: el tipo del valor ya comprobado. */
+export type SchemaOutput<S> = S extends Schema<unknown, infer O> ? O : never
+
 /** Opciones de {@link strictJsonSchema}. */
 export interface StrictJsonSchemaOptions {
 	/**
@@ -222,8 +225,8 @@ function readJsonSchema(schema: JsonSchemaSource): unknown {
  *
  * Valida siempre la respuesta con el esquema original: el modelo puede saltarse una restricción movida
  * a la descripción. Como una propiedad opcional puede llegar como `null`, declárala con `.nullish()`
- * en vez de `.optional()`. La API admite 16 propiedades con unión por petición, y cada opcional
- * convertida cuenta como una.
+ * en vez de `.optional()`. Claude 5.5 y los anteriores admiten 16 propiedades con unión por petición, y
+ * cada opcional convertida cuenta como una.
  *
  * @param schema Esquema Standard Schema con soporte de JSON Schema.
  * @throws {TypeError} Si el esquema no tiene JSON Schema o usa algo que el modo estricto no admite.
@@ -235,8 +238,8 @@ function readJsonSchema(schema: JsonSchemaSource): unknown {
  *
  * const receipt = z.object({ total: z.number().min(0), store: z.string().nullish() })
  *
+ * // `claude.generateObject` ya lo hace por ti; esto es para una petición propia.
  * const format = { type: 'json_schema', schema: strictJsonSchema(receipt) }
- * // Después: receipt.parse(JSON.parse(text))
  * ```
  */
 export function strictJsonSchema(schema: JsonSchemaSource, options: StrictJsonSchemaOptions = {}): JsonSchema {

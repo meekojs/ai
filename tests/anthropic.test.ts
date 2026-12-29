@@ -3,8 +3,9 @@ import test from 'node:test'
 
 import type { ChatStreamEvent } from '../src/types.ts'
 
-import { AiError, createAnthropic } from '../src/anthropic.ts'
-import { anthropicStream, chunkedResponse, fakeFetch, splitEvery } from './helpers.ts'
+import { createAnthropic } from '../src/anthropic.ts'
+import { AiError } from '../src/errors.ts'
+import { anthropicError, anthropicStream, chunkedResponse, fakeFetch, sentBody, serverSentEvents, splitEvery, streamUsage } from './helpers.ts'
 
 const conversation = [{ content: 'Hola', role: 'user' }] as const
 
@@ -23,34 +24,49 @@ test('stream turns the Anthropic events into text and a final done, even when ch
 	assert.deepEqual(events, [
 		{ text: '¡Ho', type: 'text' },
 		{ text: 'la!', type: 'text' },
-		{ stopReason: 'end', type: 'done', usage: { inputTokens: 12, outputTokens: 7 } },
+		{ model: 'claude-test', stopReason: 'end', type: 'done', usage: streamUsage },
 	])
 	const [{ init, url }] = fetch.calls
 	assert.equal(url, 'https://api.anthropic.com/v1/messages')
 	assert.deepEqual(init.headers, { 'anthropic-beta': 'server-side-fallback-2026-07-01', 'anthropic-version': '2026-10-21', 'content-type': 'application/json', 'x-api-key': 'test-key' })
-	assert.deepEqual(JSON.parse(String(init.body)), { fallbacks: 'default', max_tokens: 16_000, messages: conversation, model: 'claude-opus-5-5', output_config: { effort: 'low' }, stream: true, system: 'Sé breve.' })
+	assert.deepEqual(JSON.parse(String(init.body)), { fallbacks: 'default', max_tokens: 16_000, messages: conversation, model: 'claude-opus-5-6', output_config: { effort: 'low' }, stream: true, system: 'Sé breve.' })
 })
 
-test('generate joins the text blocks and reports why the answer stopped', async () => {
+test('generate joins the text blocks and reports why the answer stopped, what it used and which model answered', async () => {
 	const fetch = fakeFetch(() =>
-		Response.json({
-			content: [
-				{ thinking: '', type: 'thinking' },
-				{ text: 'Uno ', type: 'text' },
-				{ text: 'dos', type: 'text' },
-			],
-			stop_reason: 'max_tokens',
-			usage: { input_tokens: 3, output_tokens: 4 },
-		}),
+		chunkedResponse([
+			serverSentEvents([
+				{ message: { model: 'claude-haiku-5-5', usage: { input_tokens: 3, output_tokens: 1 } }, type: 'message_start' },
+				{ content_block: { signature: '', thinking: '', type: 'thinking' }, index: 0, type: 'content_block_start' },
+				{ delta: { signature: 'abc', type: 'signature_delta' }, index: 0, type: 'content_block_delta' },
+				{ content_block: { text: '', type: 'text' }, index: 1, type: 'content_block_start' },
+				{ delta: { text: 'Uno ', type: 'text_delta' }, index: 1, type: 'content_block_delta' },
+				{ content_block: { text: '', type: 'text' }, index: 2, type: 'content_block_start' },
+				{ delta: { text: 'dos', type: 'text_delta' }, index: 2, type: 'content_block_delta' },
+				{ delta: { stop_reason: 'max_tokens' }, type: 'message_delta', usage: { output_tokens: 4 } },
+				{ type: 'message_stop' },
+			]),
+		]),
 	)
 	const claude = createAnthropic({ apiKey: 'test-key', fetch, model: 'claude-haiku-5-5' })
 
 	const result = await claude.generate({ messages: conversation })
 
-	assert.deepEqual(result, { stopReason: 'max_tokens', text: 'Uno dos', usage: { inputTokens: 3, outputTokens: 4 } })
-	const body = JSON.parse(String(fetch.calls[0]!.init.body))
-	assert.equal(body.model, 'claude-haiku-5-5')
-	assert.equal(body.fallbacks, undefined, 'models without fallback support must not send it')
+	assert.deepEqual(result, { model: 'claude-haiku-5-5', stopReason: 'max_tokens', text: 'Uno dos', usage: { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 3, outputTokens: 4 } })
+	assert.equal(sentBody(fetch).model, 'claude-haiku-5-5')
+	assert.equal(sentBody(fetch).fallbacks, undefined, 'models without fallback support must not send it')
+})
+
+test('when another model takes over halfway, the result names the one that answered', async () => {
+	const events = serverSentEvents([
+		{ message: { model: 'claude-opus-5-6', usage: {} }, type: 'message_start' },
+		{ content_block: { from: { model: 'claude-opus-5-6' }, to: { model: 'claude-opus-5-5' }, type: 'fallback' }, index: 0, type: 'content_block_start' },
+		{ delta: { stop_reason: 'end_turn' }, type: 'message_delta' },
+		{ type: 'message_stop' },
+	])
+	const claude = createAnthropic({ apiKey: 'test-key', fetch: fakeFetch(() => chunkedResponse([events])) })
+
+	assert.equal((await claude.generate({ messages: conversation })).model, 'claude-opus-5-5')
 })
 
 for (const [status, type, code] of [
@@ -61,10 +77,9 @@ for (const [status, type, code] of [
 	[500, 'api_error', 'provider'],
 ] as const) {
 	test(`an HTTP ${status} from Anthropic becomes the safe code ${code}`, async () => {
-		const fetch = fakeFetch(() => Response.json({ error: { message: 'internal detail', type }, type: 'error' }, { status }))
-		const claude = createAnthropic({ apiKey: 'test-key', fetch })
+		const claude = createAnthropic({ apiKey: 'test-key', fetch: fakeFetch(() => anthropicError(status, type)), maxRetries: 0 })
 
-		await assert.rejects(claude.generate({ messages: conversation }), (error: unknown) => error instanceof AiError && error.code === code && error.status === status && !error.message.includes('internal detail'))
+		await assert.rejects(claude.generate({ messages: conversation }), (error: unknown) => error instanceof AiError && error.code === code && error.status === status && !error.message.includes('internal detail') && error.cause === 'internal detail')
 		assert.deepEqual(await collect(claude.stream({ messages: conversation })), [{ code, type: 'error' }])
 	})
 }
@@ -100,7 +115,7 @@ test('toResponse sends one JSON event per line for useChat', async () => {
 		.map((line) => JSON.parse(line))
 	assert.deepEqual(lines, [
 		{ text: 'Hola', type: 'text' },
-		{ stopReason: 'end', type: 'done', usage: { inputTokens: 12, outputTokens: 7 } },
+		{ model: 'claude-test', stopReason: 'end', type: 'done', usage: streamUsage },
 	])
 })
 
@@ -109,6 +124,21 @@ for (const [name, messages] of [
 	['a conversation that starts with the assistant', [{ content: 'Hola', role: 'assistant' }]],
 	['a blank message', [{ content: '  ', role: 'user' }]],
 	['an unknown role', [{ content: 'Hola', role: 'system' }]],
+	['an empty message', [{ content: 'Hola', role: 'user' }, null]],
+	['a part that is not one', [{ content: [null], role: 'user' }]],
+	['a text part without text', [{ content: [{ type: 'text' }], role: 'user' }]],
+	['a document without text', [{ content: [{ type: 'document' }], role: 'user' }]],
+	['an image without data', [{ content: [{ mediaType: 'image/png', type: 'image' }], role: 'user' }]],
+	['an image format that Claude does not read', [{ content: [{ data: 'cG5n', mediaType: 'image/svg+xml', type: 'image' }], role: 'user' }]],
+	['a message without parts', [{ content: [], role: 'user' }]],
+	['an unknown part', [{ content: [{ type: 'video' }], role: 'user' }]],
+	[
+		'a file from the assistant',
+		[
+			{ content: 'Hola', role: 'user' },
+			{ content: [{ text: 'Hola', type: 'text' }], role: 'assistant' },
+		],
+	],
 ] as const) {
 	test(`rejects ${name} without calling Anthropic`, async () => {
 		const fetch = fakeFetch(() => Response.json({}))
@@ -117,6 +147,56 @@ for (const [name, messages] of [
 		// Invalid on purpose, as it may arrive from an unchecked caller.
 		await assert.rejects(claude.generate({ messages: messages as never }), (error: unknown) => error instanceof AiError && error.code === 'bad_request')
 		assert.equal(fetch.calls.length, 0)
+	})
+}
+
+test('images and documents reach Anthropic in its format', async () => {
+	const fetch = fakeFetch(() => chunkedResponse([anthropicStream(['Hola'])]))
+	const claude = createAnthropic({ apiKey: 'test-key', fetch })
+
+	await claude.generate({
+		messages: [
+			{
+				content: [
+					{ data: new TextEncoder().encode('png'), mediaType: 'image/png', type: 'image', url: undefined },
+					{ type: 'image', url: 'https://example.com/a.png' },
+					{ data: 'cGRm', title: 'Factura', type: 'pdf' },
+					{ type: 'pdf', url: 'https://example.com/a.pdf' },
+					{ text: 'a,b', title: 'Datos', type: 'document' },
+					{ text: 'Compáralos.', type: 'text' },
+				],
+				role: 'user',
+			},
+		],
+	})
+
+	assert.deepEqual(sentBody(fetch).messages[0].content, [
+		{ source: { data: 'cG5n', media_type: 'image/png', type: 'base64' }, type: 'image' },
+		{ source: { type: 'url', url: 'https://example.com/a.png' }, type: 'image' },
+		{ source: { data: 'cGRm', media_type: 'application/pdf', type: 'base64' }, title: 'Factura', type: 'document' },
+		{ source: { type: 'url', url: 'https://example.com/a.pdf' }, type: 'document' },
+		{ source: { data: 'a,b', media_type: 'text/plain', type: 'text' }, title: 'Datos', type: 'document' },
+		{ text: 'Compáralos.', type: 'text' },
+	])
+})
+
+test('cache marks the instructions and the conversation, and the request overrides the client', async () => {
+	const fetch = fakeFetch(() => chunkedResponse([anthropicStream(['Hola'])]))
+	const claude = createAnthropic({ apiKey: 'test-key', cache: '5m', fetch })
+
+	await claude.generate({ cache: '1h', messages: conversation, system: 'Sé breve.' })
+
+	const mark = { ttl: '1h', type: 'ephemeral' }
+	assert.deepEqual(sentBody(fetch).cache_control, mark)
+	assert.deepEqual(sentBody(fetch).system, [{ cache_control: mark, text: 'Sé breve.', type: 'text' }])
+})
+
+for (const [name, options] of [
+	['maxRetries that is not a number', { maxRetries: Number.NaN }],
+	['a timeout that would expire at once', { timeout: Infinity }],
+] as const) {
+	test(`${name} is rejected when the client is created`, () => {
+		assert.throws(() => createAnthropic({ apiKey: 'test-key', ...options }), RangeError)
 	})
 }
 
