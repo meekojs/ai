@@ -76,6 +76,12 @@ describe('retries', () => {
 		assert.equal(fetch.calls.length, 1)
 	})
 
+	test('a failure halfway keeps the request id for support', async () => {
+		const fetch = fakeFetch(() => chunkedResponse([], { headers: { 'request-id': 'req_9' } }))
+
+		await assert.rejects(clientOf(fetch, { maxRetries: 0 }).generate({ messages }), (error: unknown) => failsWith('provider')(error) && (error as AiError).requestId === 'req_9')
+	})
+
 	test('a stream that fails before its first text is retried', async () => {
 		const response = clientOf(fetchSequence(overloaded, answer)).stream({ messages })
 		const events = []
@@ -106,10 +112,49 @@ describe('cancellation and silence', () => {
 	})
 
 	test('leaving a stream halfway cancels the request', async () => {
-		const fetch = fakeFetch(answer)
+		let released = false
+		const body = new ReadableStream<Uint8Array>({
+			cancel() {
+				released = true
+			},
+			start: (controller) => controller.enqueue(new TextEncoder().encode(anthropicStream(['Hola']).split('event: message_delta')[0])),
+		})
+		const fetch = fakeFetch(() => new Response(body))
 		for await (const _event of clientOf(fetch).stream({ messages })) break
 
 		assert.equal(fetch.calls[0]!.init.signal!.aborted, true)
+		assert.equal(released, true)
+	})
+
+	test('a reader that leaves before the first text cancels the request', async () => {
+		const silent = silentFetch()
+		let requested = (_signal: AbortSignal): void => {}
+		const request = new Promise<AbortSignal>((resolve) => (requested = resolve))
+		const fetch = fakeFetch((url, init) => {
+			requested(init.signal!)
+			return silent(url, init)
+		})
+		const body = clientOf(fetch).stream({ messages }).toResponse().body!
+		const signal = await request
+		await body.cancel()
+
+		assert.equal(signal.aborted, true)
+	})
+
+	test('an answer is read to its end, so that its connection can be reused', async () => {
+		let closed = false
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(anthropicStream(['Hola'])))
+				setTimeout(() => {
+					controller.close()
+					closed = true
+				})
+			},
+		})
+		await clientOf(fakeFetch(() => new Response(body))).generate({ messages })
+
+		assert.equal(closed, true)
 	})
 
 	test('a connection that goes silent fails as a network error', async () => {

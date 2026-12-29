@@ -74,9 +74,9 @@ const chat = useChat({ api: '/api/chat' })
 
 - `createAnthropic(options?)`:
   - `apiKey` (por defecto `ANTHROPIC_API_KEY`), `model` (por defecto `claude-opus-5-6`), `maxTokens` (16 000) y `effort` (`low` … `max`).
-  - `fallback`: activo en los modelos que lo aceptan; si el modelo rechaza la petición, la repite otro.
+  - `fallback`: activo en los modelos que lo aceptan; si el modelo rechaza la petición, la repite otro. Con `generateObject`, un rechazo a mitad de la respuesta puede llegar sin repetir.
   - `cache`: caché de prompts, `'5m'` o `'1h'` (ver abajo).
-  - `maxRetries` (2) y `timeout` (5 minutos sin recibir nada, no de duración total).
+  - `maxRetries` (2) y `timeout` (5 minutos sin recibir nada, no de duración total; déjalo por encima de 30 segundos, lo que puede callar Anthropic mientras piensa).
   - `baseUrl` y `fetch`.
 - `claude.generate(request)`: respuesta completa, `{ text, stopReason, model, usage }`. Lanza `AiError`.
 - `claude.generateObject({ schema, ...request })`: respuesta con la forma de un esquema, ya validada, `{ value, model, usage }` (ver abajo).
@@ -121,7 +121,7 @@ await claude.generate({
 })
 ```
 
-`data` son los bytes (`Uint8Array`) o su base64. Las imágenes y los PDF aceptan `url` en su lugar: la descarga Anthropic, así que tiene que ser pública. Valida en tu ruta el tipo y el tamaño de lo que suba el usuario; `useChat` solo envía texto.
+`data` son los bytes (`Uint8Array`) o su base64. Las imágenes y los PDF aceptan `url` en su lugar: la descarga Anthropic, así que tiene que ser pública. Valida en tu ruta el tipo y el tamaño de lo que suba el usuario, y no pases su JSON sin comprobar, porque cada archivo o URL se paga; `useChat` solo envía texto.
 
 ## Salida estructurada
 

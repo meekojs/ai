@@ -16,7 +16,8 @@ export interface AiErrorOptions extends ErrorOptions {
  */
 export class AiError extends Error {
 	override readonly name = 'AiError'
-	readonly requestId?: string
+	/** Identificador de la petición en Anthropic, para su soporte. */
+	requestId?: string
 	readonly retryable: boolean
 	readonly retryAfter?: number
 
