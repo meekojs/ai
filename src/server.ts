@@ -9,3 +9,4 @@ export type { ChatTool, ToolContext, ToolOptions, WebFetchOptions, WebSearchOpti
 export { defineTool, ToolError, webFetch, webSearch } from './tools'
 export type { ChatErrorCode, ChatMessage, ChatRole, ChatSource, ChatStopReason, ChatStreamEvent, ChatUsage } from './types'
 export { untrustedBlock } from './untrusted'
+export type { ChatSpend } from './usage'

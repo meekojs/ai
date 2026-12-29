@@ -1,8 +1,9 @@
 import type { JsonSchemaSource, SchemaOutput } from './json-schema'
 import type { PromptMessage } from './prompt'
 import type { ChatTool } from './tools'
-import type { ContentBlock, MessagePiece, ModelMessage, Transport } from './transport'
+import type { ContentBlock, MessageDraft, MessagePiece, ModelMessage, Transport } from './transport'
 import type { ChatSource, ChatStopReason, ChatStreamEvent, ChatUsage } from './types'
+import type { ChatSpend } from './usage'
 
 import { AiError } from './errors'
 import { strictJsonSchema } from './json-schema'
@@ -11,6 +12,7 @@ import { eventData, runTools } from './tools'
 import { canceled, requestMessage } from './transport'
 import { answerOf, hasPendingServerTool, lastTextOf, replayable, sourcesOf } from './turn'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
+import { addUsage, NO_USAGE, spendsOf } from './usage'
 
 /** Modelo por defecto. */
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5-6'
@@ -74,8 +76,8 @@ export interface AnthropicOptions {
 	/** Modelo por defecto. */
 	readonly model?: string
 	/**
-	 * Recibe los fallos de tu propio código que no llegan a quien llama: los de una herramienta y, en
-	 * `stream`, los de `onRound`. Por defecto, `console.error`.
+	 * Recibe los fallos de tu propio código que no llegan a quien llama: los de una herramienta, los
+	 * de `onSpend` y, en `stream`, los de `onRound`. Por defecto, `console.error`.
 	 */
 	readonly onError?: (error: unknown) => void
 	/** Milisegundos sin recibir nada de Anthropic antes de dar la conexión por perdida. Por defecto, 5 minutos. */
@@ -87,7 +89,7 @@ export interface ChatRound {
 	readonly model: string
 	/** Número de la vuelta, desde 1. */
 	readonly round: number
-	/** Consumo de esta vuelta, con los intentos que hubo que repetir. */
+	/** Consumo de esta vuelta, con los intentos que hubo que repetir y los modelos que rechazaron. */
 	readonly usage: ChatUsage
 }
 
@@ -107,10 +109,15 @@ export interface ChatRequest {
 	readonly messages: readonly PromptMessage[]
 	readonly model?: string
 	/**
-	 * Se llama tras cada vuelta con respuesta, aunque sea un rechazo o venga cortada; no si la petición falla. Sirve para apuntar
-	 * el consumo y para cortar por coste: con `'stop'`, la siguiente vuelta es la última.
+	 * Se llama tras cada vuelta con respuesta, aunque sea un rechazo o venga cortada; no si la petición falla. Sirve para cortar
+	 * por coste: con `'stop'`, la siguiente vuelta es la última. Para apuntar el consumo, usa `onSpend`.
 	 */
 	readonly onRound?: (round: ChatRound) => 'stop' | Promise<'stop' | undefined | void> | undefined | void
+	/**
+	 * Se llama con lo que gastó cada modelo en cada petición a la API, también si falla, se cancela o el visitante se va a
+	 * media respuesta. No se espera a que termine, y si falla, la respuesta sigue.
+	 */
+	readonly onSpend?: (spend: ChatSpend) => Promise<void> | void
 	/** Cancela la petición, por ejemplo con `request.signal` de la ruta. */
 	readonly signal?: AbortSignal
 	/** Instrucciones de sistema. */
@@ -128,7 +135,10 @@ export interface ChatResult {
 	readonly stopReason: ChatStopReason
 	/** La respuesta. Con herramientas, sin los comentarios anteriores a la última. */
 	readonly text: string
-	/** Consumo de todas las vueltas. */
+	/**
+	 * Consumo de todas las vueltas, aunque respondiera más de un modelo: para calcular el dinero, usa `onSpend`.
+	 * Si se cortó algún intento, incluye su estimación.
+	 */
 	readonly usage: ChatUsage
 }
 
@@ -228,9 +238,22 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		let usage = NO_USAGE
 		let container: string | undefined
 		let last = false
+		let spent = NO_USAGE
+		const onAttempt = (attempt: MessageDraft): void => {
+			try {
+				for (const spend of spendsOf(attempt)) {
+					spent = addUsage(spent, spend.usage)
+					void (async () => chat.onSpend?.(spend))().catch(report)
+				}
+			} catch (error) {
+				// The answer is already paid for: a count that cannot be read must not lose it.
+				report(error)
+			}
+		}
 		for (let round = 1; ; round++) {
 			last ||= round >= maxRounds
 			const closing = last && tools.length > 0
+			spent = NO_USAGE
 			const message: ModelMessage = yield* present(
 				requestMessage(
 					route,
@@ -241,11 +264,10 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 						// Changing `tool_choice` leaves the cached conversation unusable: saving it again would only cost more.
 						...(closing && round > 1 ? { cache_control: undefined } : {}),
 					},
-					{ live, signal },
+					{ live, onAttempt, signal },
 				),
 			)
 			const content = replayable(message.content)
-			const spent = [message.usage, ...message.discarded].map(usageOf).reduce(addUsage)
 			turn.push(...content)
 			usage = addUsage(usage, spent)
 			container = message.container ?? container
@@ -442,27 +464,4 @@ function stopReasonOf(reason: null | string): ChatStopReason {
 	if (reason === 'end_turn' || reason === 'stop_sequence') return 'end'
 	if (reason === 'max_tokens' || reason === 'model_context_window_exceeded') return 'max_tokens'
 	return reason === 'refusal' ? 'refusal' : 'other'
-}
-
-const NO_USAGE: ChatUsage = { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 0, outputTokens: 0, webSearches: 0 }
-
-function usageOf(usage: ModelMessage['usage']): ChatUsage {
-	const count = (name: string): number => Number(usage[name] ?? 0)
-	return {
-		cacheReadTokens: count('cache_read_input_tokens'),
-		cacheWriteTokens: count('cache_creation_input_tokens'),
-		inputTokens: count('input_tokens'),
-		outputTokens: count('output_tokens'),
-		webSearches: (usage.server_tool_use as undefined | { web_search_requests?: number })?.web_search_requests ?? 0,
-	}
-}
-
-function addUsage(a: ChatUsage, b: ChatUsage): ChatUsage {
-	return {
-		cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
-		cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
-		inputTokens: a.inputTokens + b.inputTokens,
-		outputTokens: a.outputTokens + b.outputTokens,
-		webSearches: a.webSearches + b.webSearches,
-	}
 }
