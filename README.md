@@ -88,7 +88,7 @@ const chat = useChat({ api: '/api/chat' })
 
 `request`: `messages`, `system`, `model`, `maxTokens`, `effort`, `cache`, `signal`, `onSpend` y, con herramientas, `tools`, `maxRounds` y `onRound` (ver abajo).
 
-`usage` separa la entrada en `inputTokens`, `cacheReadTokens` y `cacheWriteTokens`, porque cada una tiene su precio, y añade `outputTokens` y `webSearches`. `model` es el que respondió, que con `fallback` puede no ser el pedido; `usage` cuenta solo su intento, no el del que rechazó.
+`usage` separa la entrada en `inputTokens`, `cacheReadTokens` y `cacheWriteTokens`, porque cada una tiene su precio, y añade `outputTokens` y `webSearches`. `model` es el que respondió, que con `fallback` puede no ser el pedido. `usage` suma todo lo que se paga, también los intentos repetidos y los del modelo que rechazó: para pasarlo a dinero, usa `onSpend`, que lo separa por modelo.
 
 > `claude-opus-5-6` exige que la organización de Anthropic conserve los datos 30 días. Si la tuya tiene retención cero, usa `model: 'claude-opus-5-5'`.
 
@@ -197,7 +197,7 @@ En la página, `chat.activity.value` es el último dato mientras no llegue más 
 
 ### Apuntar lo gastado
 
-Una respuesta que el visitante abandona, o que se corta, también se paga. `onSpend` se llama una vez por cada petición a la API que el modelo empezó a responder, acabe como acabe: súmalas para saber lo gastado.
+Una respuesta que el visitante abandona, o que se corta, también se paga. `onSpend` se llama con lo que gastó cada modelo en cada petición a la API, acabe como acabe: súmalo para saber lo gastado.
 
 ```ts
 claude.stream({
@@ -207,10 +207,11 @@ claude.stream({
 })
 ```
 
-- Con herramientas o reintentos se llama varias veces, cada una con el `model` que respondió, porque cada uno tiene su precio.
+- Se llama varias veces si hay herramientas, reintentos u otro modelo toma el relevo del que rechazó (`fallback`), porque cada modelo tiene su precio. Un rechazo que Anthropic no cobra no se informa.
 - `estimated` es `true` si la respuesta se cortó antes de que Anthropic diera la cuenta final. La entrada es entonces la que comunicó al empezar y la salida se calcula por el texto recibido: puede quedarse corta si el modelo razonó o buscó en la web.
 - La respuesta no la espera, y si falla, el fallo va a `onError`. Si tu plataforma apaga el proceso al responder, guarda dentro de su `waitUntil`.
-- Si se cancela antes de que el modelo empiece a responder, no hay nada que contar y no se llama.
+- Si se cancela antes de que el modelo empiece a responder, no se puede saber qué se gastó y no se llama.
+- Si cancelas `stream` con tu propia `signal`, termina de leerlo o cancela el cuerpo de la `Response`: hasta entonces no se cierra ni se informa. Cuando el visitante se desconecta, Meeko ya lo hace.
 
 ### Límite de vueltas y de coste
 

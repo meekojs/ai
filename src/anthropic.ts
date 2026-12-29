@@ -12,7 +12,7 @@ import { eventData, runTools } from './tools'
 import { canceled, requestMessage } from './transport'
 import { answerOf, hasPendingServerTool, lastTextOf, replayable, sourcesOf } from './turn'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
-import { addUsage, NO_USAGE, spendOf } from './usage'
+import { addUsage, NO_USAGE, spendsOf } from './usage'
 
 /** Modelo por defecto. */
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5-6'
@@ -89,7 +89,7 @@ export interface ChatRound {
 	readonly model: string
 	/** Número de la vuelta, desde 1. */
 	readonly round: number
-	/** Consumo de esta vuelta, con los intentos que hubo que repetir. */
+	/** Consumo de esta vuelta, con los intentos que hubo que repetir y los modelos que rechazaron. */
 	readonly usage: ChatUsage
 }
 
@@ -114,8 +114,8 @@ export interface ChatRequest {
 	 */
 	readonly onRound?: (round: ChatRound) => 'stop' | Promise<'stop' | undefined | void> | undefined | void
 	/**
-	 * Se llama una vez por cada petición a la API que se paga, también si falla, se cancela o el visitante se va a media
-	 * respuesta. Sumadas dan todo lo gastado. No se espera a que termine, y si falla, la respuesta sigue.
+	 * Se llama con lo que gastó cada modelo en cada petición a la API, también si falla, se cancela o el visitante se va a
+	 * media respuesta. No se espera a que termine, y si falla, la respuesta sigue.
 	 */
 	readonly onSpend?: (spend: ChatSpend) => Promise<void> | void
 	/** Cancela la petición, por ejemplo con `request.signal` de la ruta. */
@@ -135,7 +135,10 @@ export interface ChatResult {
 	readonly stopReason: ChatStopReason
 	/** La respuesta. Con herramientas, sin los comentarios anteriores a la última. */
 	readonly text: string
-	/** Consumo de todas las vueltas. */
+	/**
+	 * Consumo de todas las vueltas, aunque respondiera más de un modelo: para calcular el dinero, usa `onSpend`.
+	 * Si se cortó algún intento, incluye su estimación.
+	 */
 	readonly usage: ChatUsage
 }
 
@@ -237,10 +240,10 @@ export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient
 		let last = false
 		let spent = NO_USAGE
 		const onAttempt = (attempt: MessageDraft): void => {
-			const spend = spendOf(attempt)
-			if (!spend) return
-			spent = addUsage(spent, spend.usage)
-			void (async () => chat.onSpend?.(spend))().catch(report)
+			for (const spend of spendsOf(attempt)) {
+				spent = addUsage(spent, spend.usage)
+				void (async () => chat.onSpend?.(spend))().catch(report)
+			}
 		}
 		for (let round = 1; ; round++) {
 			last ||= round >= maxRounds

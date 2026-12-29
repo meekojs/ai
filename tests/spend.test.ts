@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { describe, test } from 'node:test'
 
 import type { AnthropicOptions, ChatRequest } from '../src/anthropic.ts'
 import type { ChatSpend } from '../src/usage.ts'
@@ -100,6 +100,66 @@ test('the estimate counts reasoning, tool inputs and the searches that worked', 
 
 	assert.deepEqual(spends, [{ ...cut, usage: { ...cut.usage, webSearches: 1 } }])
 })
+
+test('the count that Anthropic gave at the start is the least an interrupted answer spent', async () => {
+	const start = { message: { model: 'claude-test', usage: { input_tokens: 10, output_tokens: 25 } }, type: 'message_start' }
+	const { claude, request, spends } = spending(
+		fakeFetch(() => chunkedResponse([serverSentEvents([start, ...thirtyChars])])),
+		{ maxRetries: 0 },
+	)
+
+	await assert.rejects(claude.generate(request))
+
+	assert.equal(spends[0]!.usage.outputTokens, 25)
+})
+
+describe('when another model takes over from the one that refused', () => {
+	const handover = (index: number, category: null | string): AnthropicEvent[] => block(index, { from: { model: 'first' }, to: { model: 'second' }, trigger: { category, type: 'refusal' }, type: 'fallback' })
+	const opening = (model: string) => ({ message: { model, usage: { input_tokens: 50, output_tokens: 1 } }, type: 'message_start' })
+	const words = (index: number, chars: number) => block(index, { text: '', type: 'text' }, { text: 'a'.repeat(chars), type: 'text_delta' })
+	const iteration = (model: string, input: number, output: number) => ({ input_tokens: input, model, output_tokens: output, type: 'message' })
+	const ending = (...declined: object[]) => [
+		{ delta: { stop_reason: 'end_turn' }, type: 'message_delta', usage: { input_tokens: 51, iterations: [...declined, iteration('second', 51, 20)], output_tokens: 20 } },
+		{ type: 'message_stop' },
+	]
+	const answered = 'second: 51 in, 20 out'
+
+	for (const [name, events, expected] of [
+		['halfway, both are reported', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...words(2, 9), ...ending(iteration('first', 50, 100))], ['first: 50 in, 100 out', answered]],
+		['after using tools, its entries are added up', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...ending(iteration('first', 50, 100), iteration('first', 70, 5))], ['first: 120 in, 105 out', answered]],
+		['before writing, for a free reason, only the second is reported', [opening('second'), ...handover(0, 'cyber'), ...words(1, 9), ...ending(iteration('first', 50, 0))], [answered]],
+		['before writing, for a charged reason, both are reported', [opening('second'), ...handover(0, 'bio'), ...words(1, 9), ...ending(iteration('first', 50, 0))], ['first: 50 in, 0 out', answered]],
+		['and the answer is cut later, each one is estimated by what it wrote', [opening('first'), ...words(0, 30), ...handover(1, 'cyber'), ...words(2, 9)], ['first: 50 in, 10 out, estimated', 'second: 50 in, 3 out, estimated']],
+	] as const) {
+		test(name, async () => {
+			const { claude, request, spends } = spending(
+				fakeFetch(() => chunkedResponse([serverSentEvents(events)])),
+				{ maxRetries: 0 },
+			)
+
+			await claude.generate(request).catch(() => {})
+
+			assert.deepEqual(
+				spends.map(({ estimated, model, usage }) => `${model}: ${usage.inputTokens} in, ${usage.outputTokens} out${estimated ? ', estimated' : ''}`),
+				expected,
+			)
+		})
+	}
+})
+
+for (const [category, times] of [
+	['cyber', 0],
+	['bio', 1],
+] as const) {
+	test(`a refusal for ${category} before writing anything is reported ${times} times`, async () => {
+		const start = { message: { model: 'claude-test', usage: { input_tokens: 10, output_tokens: 0 } }, type: 'message_start' }
+		const refusal = { delta: { stop_details: { category, type: 'refusal' }, stop_reason: 'refusal' }, type: 'message_delta', usage: { output_tokens: 0 } }
+		const { claude, request, spends } = spending(fakeFetch(() => chunkedResponse([serverSentEvents([start, refusal, { type: 'message_stop' }])])))
+
+		assert.equal((await claude.generate(request)).stopReason, 'refusal')
+		assert.equal(spends.length, times)
+	})
+}
 
 test('a request that Anthropic rejects spends nothing', async () => {
 	const { claude, request, spends } = spending(fakeFetch(() => anthropicError(400, 'invalid_request_error')))

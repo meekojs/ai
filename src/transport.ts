@@ -42,7 +42,12 @@ export interface MessageDraft {
 	content: { [field: string]: unknown; type: string }[]
 	/** Entradas de herramientas a medio recibir, por la posición de su bloque. */
 	inputs: Map<number, string>
+	/** Quien responde: el que diga la API o, mientras tanto, el pedido. */
 	model: string
+	/** Categoría del rechazo, si lo hubo. */
+	refusal?: null | string
+	/** Si el modelo llegó a empezar. */
+	started: boolean
 	stopReason: null | string
 	/** Consumo con los nombres de la API. */
 	usage: Record<string, unknown>
@@ -59,7 +64,7 @@ interface ContentDelta {
 
 interface StreamEvent {
 	readonly content_block?: ContentBlock
-	readonly delta?: ContentDelta & { readonly container?: { readonly id?: string } | null; readonly stop_reason?: null | string }
+	readonly delta?: ContentDelta & { readonly container?: { readonly id?: string } | null; readonly stop_details?: { readonly category?: null | string } | null; readonly stop_reason?: null | string }
 	readonly error?: { readonly message?: string; readonly type?: string }
 	readonly index?: number
 	readonly message?: { readonly container?: { readonly id?: string } | null; readonly model?: string; readonly usage?: Record<string, unknown> }
@@ -87,10 +92,10 @@ export type MessagePiece = ContentBlock | string
 export async function* requestMessage(transport: Transport, body: Readonly<Record<string, unknown>>, { live, onAttempt, signal }: RequestOptions): AsyncGenerator<MessagePiece, ModelMessage, undefined> {
 	const payload = JSON.stringify({ ...body, stream: true })
 	for (let retry = 0; ; retry++) {
-		const message: MessageDraft = { content: [], inputs: new Map(), model: '', stopReason: null, usage: {} }
+		const message: MessageDraft = { content: [], inputs: new Map(), model: String(body.model), started: false, stopReason: null, usage: {} }
 		let shown = false
 		try {
-			for await (const piece of receive(transport, payload, message, signal)) {
+			for await (const piece of receive(transport, payload, message, { onAttempt, signal })) {
 				shown ||= typeof piece === 'string'
 				yield piece
 			}
@@ -102,14 +107,12 @@ export async function* requestMessage(transport: Transport, body: Readonly<Recor
 			await wait(delay, undefined, { signal }).catch(() => {
 				throw canceled()
 			})
-		} finally {
-			onAttempt(message)
 		}
 	}
 }
 
 /** Un intento: emite el texto y va completando `message`. Al salir, por lo que sea, corta la conexión. */
-async function* receive(transport: Transport, body: string, message: MessageDraft, signal: AbortSignal | undefined): AsyncGenerator<MessagePiece, void, undefined> {
+async function* receive(transport: Transport, body: string, message: MessageDraft, { onAttempt, signal }: Omit<RequestOptions, 'live'>): AsyncGenerator<MessagePiece, void, undefined> {
 	const connection = new AbortController()
 	let complete = false
 	let requestId: string | undefined
@@ -156,6 +159,7 @@ async function* receive(transport: Transport, body: string, message: MessageDraf
 	} finally {
 		clearTimeout(timer)
 		connection.abort()
+		onAttempt(message)
 	}
 }
 
@@ -182,12 +186,14 @@ function applyEvent(message: MessageDraft, { content_block: block, delta, error,
 		case 'message_delta':
 			message.container = delta?.container?.id ?? message.container
 			message.stopReason = delta?.stop_reason ?? message.stopReason
+			message.refusal = delta?.stop_details?.category ?? message.refusal
 			// The counts are cumulative, and the ones that did not change may be missing or null.
 			for (const [name, count] of Object.entries(usage ?? {})) if (count !== null) message.usage[name] = count
 			return
 		case 'message_start':
 			message.container = start?.container?.id
-			message.model = start?.model ?? ''
+			message.model = start?.model ?? message.model
+			message.started = true
 			message.usage = { ...start?.usage }
 	}
 }
