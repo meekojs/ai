@@ -72,38 +72,80 @@ const chat = useChat({ api: '/api/chat' })
 
 ### `@meekojs/ai/server`
 
-- `createAnthropic(options?)`: `apiKey` (por defecto `ANTHROPIC_API_KEY`), `model` (por defecto `claude-opus-5-5`), `maxTokens` (16 000), `effort` (`low` … `max`), `fallback` (activo en los modelos que lo aceptan: si el modelo rechaza la petición, la repite otro), `baseUrl` y `fetch`.
-- `claude.generate(request)`: respuesta completa, `{ text, stopReason, usage }`. Lanza `AiError` con `code` y `status`.
+- `createAnthropic(options?)`:
+  - `apiKey` (por defecto `ANTHROPIC_API_KEY`), `model` (por defecto `claude-opus-5-6`), `maxTokens` (16 000) y `effort` (`low` … `max`).
+  - `fallback`: activo en los modelos que lo aceptan; si el modelo rechaza la petición, la repite otro.
+  - `cache`: caché de prompts, `'5m'` o `'1h'` (ver abajo).
+  - `maxRetries` (2) y `timeout` (5 minutos sin recibir nada, no de duración total).
+  - `baseUrl` y `fetch`.
+- `claude.generate(request)`: respuesta completa, `{ text, stopReason, model, usage }`. Lanza `AiError`.
+- `claude.generateObject({ schema, ...request })`: respuesta con la forma de un esquema, ya validada, `{ value, model, usage }` (ver abajo).
 - `claude.stream(request)`: se recorre como eventos (`for await`), con `.text()` o con `.toResponse()`.
 - `chatStreamResponse(events, init?)`: la `Response` NDJSON que lee `useChat`, para eventos propios.
 - `strictJsonSchema(schema, { optional? })`: JSON Schema estricto para la salida estructurada y las herramientas (ver abajo).
 - `untrustedBlock(label, text)`: rodea un texto de terceros con una etiqueta única dentro de un prompt (ver abajo).
 
-`request`: `messages`, `system`, `model`, `maxTokens`, `effort` y `signal`.
+`request`: `messages`, `system`, `model`, `maxTokens`, `effort`, `cache` y `signal`.
+
+`usage` separa la entrada en `inputTokens`, `cacheReadTokens` y `cacheWriteTokens`, porque cada una tiene su precio, y añade `outputTokens`. `model` es el que respondió, que con `fallback` puede no ser el pedido; `usage` cuenta solo su intento, no el del que rechazó.
+
+> `claude-opus-5-6` exige que la organización de Anthropic conserve los datos 30 días. Si la tuya tiene retención cero, usa `model: 'claude-opus-5-5'`.
+
+### Errores y reintentos
+
+`AiError` lleva un `code` que se puede enseñar al usuario, `status`, `requestId` (para el soporte de Anthropic), `retryable` y, en `cause`, el detalle para tus registros: no lo envíes al navegador.
+
+Los fallos pasajeros (límites de uso, sobrecarga, cortes de red) se repiten solos con espera creciente, y se respeta la que pida Anthropic hasta un minuto. Un `stream` que ya enseñó texto no se repite: saldría dos veces. Cancelar `signal` corta también la espera.
 
 ### `@meekojs/ai`
 
 - `useChat({ api, body?, initialMessages?, onFinish?, fetch? })`.
 
-## Salida estructurada
+## Imágenes y documentos
 
-`strictJsonSchema` convierte un esquema en el JSON Schema que admiten `output_config.format` y las herramientas con `strict: true`: todas las propiedades obligatorias, `additionalProperties: false` en cada objeto y las restricciones que la API rechaza (`minimum`, `maxLength`, patrones complejos…) escritas en la descripción. Acepta los esquemas con [Standard JSON Schema](https://standardschema.dev/) o con `toJSONSchema()`: los de Zod 4 sirven tal cual y los de Valibot, con `toStandardJsonSchema` de `@valibot/to-json-schema`.
+El contenido de un mensaje del usuario puede ser una lista de partes. Pon los archivos antes de las instrucciones:
 
 ```ts
-import { strictJsonSchema } from '@meekojs/ai/server'
+await claude.generate({
+	messages: [
+		{
+			content: [
+				{ data: bytes, title: 'Factura', type: 'pdf' },
+				{ data: photo, mediaType: 'image/jpeg', type: 'image' },
+				{ text: csv, title: 'Pedidos', type: 'document' },
+				{ text: '¿Coinciden los importes?', type: 'text' },
+			],
+			role: 'user',
+		},
+	],
+})
+```
+
+`data` son los bytes (`Uint8Array`) o su base64. Las imágenes y los PDF aceptan `url` en su lugar: la descarga Anthropic, así que tiene que ser pública. Valida en tu ruta el tipo y el tamaño de lo que suba el usuario; `useChat` solo envía texto.
+
+## Salida estructurada
+
+```ts
 import { z } from 'zod'
 
 const receipt = z.object({ store: z.string().nullish(), total: z.number().min(0) })
 
-const format = { schema: strictJsonSchema(receipt), type: 'json_schema' }
+const { value } = await claude.generateObject({ messages, schema: receipt })
+// value: { store?: string | null, total: number }
 ```
 
-- Valida siempre la respuesta con el esquema original: el modelo puede saltarse lo que solo está en la descripción.
-- Una propiedad opcional llega como `null` si no hay valor: declárala con `.nullish()`, porque `.optional()` rechaza `null`. Con `{ optional: 'error' }`, una opcional lanza. Una con valor por defecto solo se hace obligatoria.
-- La API admite 16 propiedades con unión por petición, y cada opcional convertida cuenta como una.
+Si la respuesta no sirve, lanza `AiError` con `refusal` (el modelo la rechazó), `max_tokens` (no cupo: sube `maxTokens`, que admite respuestas largas) o `invalid_output` (no cumple el esquema; los motivos van en `cause`). Cuando la propia API avisa de que no pudo cumplir el esquema, la petición se repite sola, y cada intento se paga.
+
+El esquema se convierte con `strictJsonSchema`, que también puedes usar suelto: todas las propiedades obligatorias, `additionalProperties: false` en cada objeto y las restricciones que la API rechaza (`minimum`, `maxLength`, patrones complejos…) escritas en la descripción. Acepta los esquemas con [Standard JSON Schema](https://standardschema.dev/) o con `toJSONSchema()`: los de Zod 4 sirven tal cual y los de Valibot, con `toStandardJsonSchema` de `@valibot/to-json-schema`.
+
+- La respuesta se valida con el esquema original: el modelo puede saltarse lo que solo está en la descripción.
+- Una propiedad opcional llega como `null` si no hay valor: declárala con `.nullish()`, porque `.optional()` rechaza `null`. Con `strictJsonSchema(schema, { optional: 'error' })`, una opcional lanza. Una con valor por defecto solo se hace obligatoria.
+- Claude 5.5 y los anteriores admiten 16 propiedades con unión por petición, y cada opcional convertida cuenta como una.
 - Lo que no tiene equivalente (objetos de claves libres, tuplas, esquemas recursivos, `z.any()`) lanza `TypeError` con la ruta de la propiedad.
 
-`createAnthropic` todavía no envía `output_config.format` ni herramientas: usa el esquema en tu propia petición.
+## Caché de prompts
+
+`cache: '5m'` guarda las instrucciones (`system`) y la conversación, y la siguiente petición que empiece igual las lee a una fracción del precio. Guardar cuesta algo más que enviar, y con `'1h'` el doble: actívala cuando el principio se repita, y pon lo que cambia al final. Los principios muy cortos no se guardan. `usage.cacheReadTokens` dice si funciona.
 
 ## Texto no confiable
 

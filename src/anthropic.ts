@@ -1,17 +1,42 @@
-import type { ChatErrorCode, ChatMessage, ChatStopReason, ChatStreamEvent, ChatUsage } from './types'
+import type { JsonSchemaSource, SchemaOutput } from './json-schema'
+import type { PromptMessage } from './prompt'
+import type { ContentBlock, ModelMessage, Transport } from './transport'
+import type { ChatStopReason, ChatStreamEvent, ChatUsage } from './types'
 
-import { readServerSentEvents } from './lines'
+import { AiError } from './errors'
+import { strictJsonSchema } from './json-schema'
+import { toApiMessages } from './prompt'
+import { requestMessage } from './transport'
 import { CHAT_STREAM_CONTENT_TYPE } from './types'
 
 /** Modelo por defecto. */
-export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5-5'
+export const DEFAULT_ANTHROPIC_MODEL = 'claude-opus-5-6'
 /** Límite de tokens de salida por defecto de cada respuesta. */
 export const DEFAULT_MAX_TOKENS = 16_000
+const DEFAULT_MAX_RETRIES = 2
+const DEFAULT_TIMEOUT = 5 * 60_000
 const DEFAULT_BASE_URL = 'https://api.anthropic.com'
 const API_VERSION = '2026-10-21'
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01'
 /** Modelos que aceptan `fallbacks: "default"`: si el modelo rechaza la petición, la repite otro. */
-const MODELS_WITH_FALLBACK: ReadonlySet<string> = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+const MODELS_WITH_FALLBACK: ReadonlySet<string> = new Set([
+	'claude-fable-5',
+	'claude-fable-5-1',
+	'claude-fable-5-2',
+	'claude-mythos-5-1',
+	'claude-mythos-5-2',
+	'claude-opus-5',
+	'claude-opus-5-5',
+	'claude-opus-5-6',
+	'claude-sonnet-5-5',
+	'claude-sonnet-5-6',
+])
+
+/**
+ * Cuánto se guarda en la caché el principio de la petición. Leerlo cuesta mucho menos que enviarlo de
+ * nuevo; guardarlo, algo más, sobre todo con `1h`.
+ */
+export type CacheDuration = '1h' | '5m'
 
 /** Esfuerzo del modelo: más esfuerzo, respuestas más pensadas, más lentas y más caras. */
 export type AnthropicEffort = 'high' | 'low' | 'max' | 'medium' | 'xhigh'
@@ -22,6 +47,8 @@ export interface AnthropicOptions {
 	readonly apiKey?: string
 	/** URL base de la API, para un proxy propio. */
 	readonly baseUrl?: string
+	/** Caché de prompts por defecto de cada petición. Sin ella, no se usa. */
+	readonly cache?: CacheDuration
 	/** Esfuerzo por defecto de cada petición. Sin él, el del modelo. */
 	readonly effort?: AnthropicEffort
 	/**
@@ -31,18 +58,24 @@ export interface AnthropicOptions {
 	readonly fallback?: boolean
 	/** `fetch` que se usa para llamar a la API, para pruebas o un entorno sin `fetch` global. */
 	readonly fetch?: typeof fetch
+	/** Veces que se repite una petición que falla por algo pasajero. Por defecto, 2. */
+	readonly maxRetries?: number
 	/** Tokens de salida por defecto de cada respuesta. */
 	readonly maxTokens?: number
 	/** Modelo por defecto. */
 	readonly model?: string
+	/** Milisegundos sin recibir nada de Anthropic antes de dar la conexión por perdida. Por defecto, 5 minutos. */
+	readonly timeout?: number
 }
 
 /** Una petición de chat. */
 export interface ChatRequest {
+	/** Guarda en la caché las instrucciones y la conversación, para que la siguiente petición las reutilice. */
+	readonly cache?: CacheDuration
 	readonly effort?: AnthropicEffort
 	readonly maxTokens?: number
 	/** La conversación: empieza por un mensaje `user`. */
-	readonly messages: readonly ChatMessage[]
+	readonly messages: readonly PromptMessage[]
 	readonly model?: string
 	/** Cancela la petición, por ejemplo con `request.signal` de la ruta. */
 	readonly signal?: AbortSignal
@@ -52,9 +85,25 @@ export interface ChatRequest {
 
 /** Respuesta completa de `generate`. */
 export interface ChatResult {
+	/** Modelo que respondió. Puede no ser el pedido, si otro repitió la petición (`fallback`). */
+	readonly model: string
 	readonly stopReason: ChatStopReason
 	readonly text: string
 	readonly usage: ChatUsage
+}
+
+/** Una petición cuya respuesta sigue un esquema. */
+export interface ObjectRequest<S extends JsonSchemaSource> extends ChatRequest {
+	/** Forma de la respuesta. Un esquema que `strictJsonSchema` pueda convertir. */
+	readonly schema: S
+}
+
+/** Respuesta de `generateObject`. */
+export interface ObjectResult<T> {
+	readonly model: string
+	readonly usage: ChatUsage
+	/** La respuesta, ya validada con el esquema. */
+	readonly value: T
 }
 
 /** Respuesta en streaming: se recorre una sola vez, como eventos, como texto o como `Response`. */
@@ -69,22 +118,13 @@ export interface ChatStream extends AsyncIterable<ChatStreamEvent> {
 export interface AnthropicClient {
 	/** Pide una respuesta completa. Lanza `AiError` si falla. */
 	generate(request: ChatRequest): Promise<ChatResult>
+	/**
+	 * Pide una respuesta con la forma de un esquema y la devuelve validada. Lanza `AiError` si falla, si el
+	 * modelo la rechaza (`refusal`), si no cabe (`max_tokens`) o si no cumple el esquema (`invalid_output`).
+	 */
+	generateObject<S extends JsonSchemaSource>(request: ObjectRequest<S>): Promise<ObjectResult<SchemaOutput<S>>>
 	/** Pide una respuesta en streaming. La petición sale al empezar a leerla. */
 	stream(request: ChatRequest): ChatStream
-}
-
-/** Error de una petición al proveedor, con un código seguro de enseñar al usuario. */
-export class AiError extends Error {
-	override readonly name = 'AiError'
-
-	constructor(
-		readonly code: ChatErrorCode,
-		message: string,
-		readonly status?: number,
-		options?: ErrorOptions,
-	) {
-		super(message, options)
-	}
 }
 
 /**
@@ -101,71 +141,96 @@ export class AiError extends Error {
 export function createAnthropic(options: AnthropicOptions = {}): AnthropicClient {
 	const apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY
 	if (!apiKey) throw new Error('Falta la clave de Anthropic: define ANTHROPIC_API_KEY o pasa apiKey a createAnthropic().')
-	const send = options.fetch ?? fetch
-	const endpoint = `${(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1/messages`
+	const headers = { 'anthropic-version': API_VERSION, 'content-type': 'application/json', 'x-api-key': apiKey }
+	const transport: Transport = {
+		endpoint: `${(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1/messages`,
+		fetch: options.fetch ?? fetch,
+		headers,
+		maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
+		timeout: options.timeout ?? DEFAULT_TIMEOUT,
+	}
 
-	async function request(chat: ChatRequest, stream: boolean): Promise<Response> {
-		assertConversation(chat.messages)
+	/** Emite el texto de la respuesta según llega y devuelve el resultado completo. */
+	async function* respond(chat: ChatRequest, live: boolean, format?: object): AsyncGenerator<string, ChatResult, undefined> {
 		const model = chat.model ?? options.model ?? DEFAULT_ANTHROPIC_MODEL
 		const effort = chat.effort ?? options.effort
+		const cache = chat.cache ?? options.cache
+		const cacheControl = cache && { cache_control: { ttl: cache, type: 'ephemeral' } }
 		const fallback = options.fallback !== false && MODELS_WITH_FALLBACK.has(model)
-		const headers: Record<string, string> = { 'anthropic-version': API_VERSION, 'content-type': 'application/json', 'x-api-key': apiKey! }
-		if (fallback) headers['anthropic-beta'] = FALLBACK_BETA
 		const body = {
 			max_tokens: chat.maxTokens ?? options.maxTokens ?? DEFAULT_MAX_TOKENS,
-			messages: chat.messages.map(({ content, role }) => ({ content, role })),
+			messages: toApiMessages(chat.messages),
 			model,
-			...(chat.system ? { system: chat.system } : {}),
-			...(effort ? { output_config: { effort } } : {}),
+			// The conversation gets its own breakpoint; this one lets other conversations reuse the instructions.
+			...(chat.system ? { system: cacheControl ? [{ ...cacheControl, text: chat.system, type: 'text' }] : chat.system } : {}),
+			...cacheControl,
+			...(effort || format ? { output_config: { ...(effort ? { effort } : {}), ...(format ? { format } : {}) } } : {}),
 			...(fallback ? { fallbacks: 'default' } : {}),
-			...(stream ? { stream: true } : {}),
 		}
-		let response: Response
-		try {
-			response = await send(endpoint, { body: JSON.stringify(body), headers, method: 'POST', signal: chat.signal })
-		} catch (error) {
-			throw chat.signal?.aborted ? new AiError('aborted', 'La petición se canceló.') : new AiError('network', 'No se pudo conectar con Anthropic.', undefined, { cause: error })
-		}
-		if (!response.ok) throw await providerError(response)
-		return response
+		const message = yield* requestMessage(fallback ? { ...transport, headers: { ...headers, 'anthropic-beta': FALLBACK_BETA } } : transport, body, { live, signal: chat.signal })
+		return { model: message.model, stopReason: stopReasonOf(message.stopReason), text: textOf(message.content), usage: usageOf(message.usage) }
 	}
 
 	return {
-		async generate(chat) {
-			const response = await request(chat, false)
-			const message = (await response.json()) as AnthropicMessage
-			const text = message.content.flatMap((block) => (block.type === 'text' && typeof block.text === 'string' ? [block.text] : [])).join('')
-			return { stopReason: stopReasonOf(message.stop_reason), text, usage: usageOf(message.usage) }
+		generate: (chat) => finish(respond(chat, false)),
+		async generateObject({ schema, ...chat }) {
+			const { model, stopReason, text, usage } = await finish(respond(chat, false, { schema: strictJsonSchema(schema), type: 'json_schema' }))
+			if (stopReason === 'refusal') throw new AiError('refusal', 'El modelo rechazó la petición.')
+			if (stopReason === 'max_tokens') throw new AiError('max_tokens', 'La respuesta no cupo en maxTokens.')
+			if (stopReason !== 'end') throw new AiError('provider', 'El modelo no terminó la respuesta.')
+			return { model, usage, value: await parseObject(schema, text) }
 		},
 		stream(chat) {
 			let consumed = false
-			const events = async function* (): AsyncGenerator<ChatStreamEvent, void, undefined> {
+			const start = (live: boolean): AsyncGenerator<string, ChatResult, undefined> => {
 				if (consumed) throw new Error('Una respuesta en streaming sólo se puede leer una vez.')
 				consumed = true
+				return respond(chat, live)
+			}
+			const events = async function* (): AsyncGenerator<ChatStreamEvent, void, undefined> {
+				const response = start(true)
 				try {
-					const response = await request(chat, true)
-					if (!response.body) throw new AiError('provider', 'Anthropic respondió sin cuerpo.')
-					yield* streamEvents(response.body)
+					let step = await response.next()
+					while (!step.done) {
+						yield { text: step.value, type: 'text' }
+						step = await response.next()
+					}
+					const { model, stopReason, usage } = step.value
+					yield { model, stopReason, type: 'done', usage }
 				} catch (error) {
-					yield { code: error instanceof AiError ? error.code : chat.signal?.aborted ? 'aborted' : 'provider', type: 'error' }
+					yield { code: error instanceof AiError ? error.code : 'provider', type: 'error' }
+				} finally {
+					// Leaving halfway cancels the request: an abandoned answer is paid too.
+					await response.return(undefined as never)
 				}
 			}
 			return {
 				[Symbol.asyncIterator]: events,
-				async text() {
-					let text = ''
-					for await (const event of events()) {
-						if (event.type === 'text') text += event.text
-						else if (event.type === 'error') throw new AiError(event.code, 'La respuesta de Anthropic falló.')
-					}
-					return text
-				},
-				toResponse(init) {
-					return chatStreamResponse(events(), init)
-				},
+				text: async () => (await finish(start(false))).text,
+				toResponse: (init) => chatStreamResponse(events(), init),
 			}
 		},
 	}
+}
+
+/** Agota una respuesta cuyo texto no se enseña según llega y devuelve su resultado. */
+async function finish(response: AsyncGenerator<string, ChatResult, undefined>): Promise<ChatResult> {
+	let step = await response.next()
+	while (!step.done) step = await response.next()
+	return step.value
+}
+
+/** Lee el JSON de la respuesta y lo valida con el esquema original, que es más estricto que el que ve el modelo. */
+async function parseObject<S extends JsonSchemaSource>(schema: S, text: string): Promise<SchemaOutput<S>> {
+	let value: unknown
+	try {
+		value = JSON.parse(text)
+	} catch (error) {
+		throw new AiError('invalid_output', 'La respuesta del modelo no es JSON.', undefined, { cause: error, retryable: true })
+	}
+	const result = await schema['~standard'].validate(value)
+	if (result.issues) throw new AiError('invalid_output', 'La respuesta del modelo no cumple el esquema.', undefined, { cause: result.issues, retryable: true })
+	return result.value as SchemaOutput<S>
 }
 
 /** Convierte eventos de chat en una `Response` NDJSON, la que lee `useChat`. */
@@ -188,77 +253,17 @@ export function chatStreamResponse(events: AsyncIterable<ChatStreamEvent>, init:
 	return new Response(body, { ...init, headers })
 }
 
-interface AnthropicContentBlock {
-	readonly text?: string
-	readonly type: string
+function textOf(content: readonly ContentBlock[]): string {
+	return content.map((block) => (block.type === 'text' && typeof block.text === 'string' ? block.text : '')).join('')
 }
 
-interface AnthropicMessage {
-	readonly content: readonly AnthropicContentBlock[]
-	readonly stop_reason: null | string
-	readonly usage?: AnthropicUsage
-}
-
-interface AnthropicUsage {
-	readonly input_tokens?: number
-	readonly output_tokens?: number
-}
-
-/** Los eventos SSE de Anthropic que importan: texto, motivo de fin, consumo y errores. */
-async function* streamEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<ChatStreamEvent, void, undefined> {
-	let stopReason: ChatStopReason = 'other'
-	let inputTokens = 0
-	let outputTokens = 0
-	for await (const { data } of readServerSentEvents(body)) {
-		const event = JSON.parse(data) as { delta?: { stop_reason?: null | string; text?: string; type?: string }; error?: { type?: string }; message?: { usage?: AnthropicUsage }; type: string; usage?: AnthropicUsage }
-		switch (event.type) {
-			case 'content_block_delta':
-				if (event.delta?.type === 'text_delta' && event.delta.text) yield { text: event.delta.text, type: 'text' }
-				break
-			case 'error':
-				yield { code: errorCodeOf(event.error?.type), type: 'error' }
-				return
-			case 'message_delta':
-				if (event.delta?.stop_reason) stopReason = stopReasonOf(event.delta.stop_reason)
-				outputTokens = event.usage?.output_tokens ?? outputTokens
-				break
-			case 'message_start':
-				inputTokens = event.message?.usage?.input_tokens ?? 0
-				break
-			case 'message_stop':
-				yield { stopReason, type: 'done', usage: { inputTokens, outputTokens } }
-				return
-		}
-	}
-	throw new AiError('provider', 'La respuesta de Anthropic se cortó antes de terminar.')
-}
-
-function assertConversation(messages: readonly ChatMessage[]): void {
-	if (messages.length === 0 || messages[0]!.role !== 'user') throw new AiError('bad_request', 'La conversación debe empezar con un mensaje del usuario.')
-	if (messages.some((message) => (message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string' || message.content.trim() === '')) {
-		throw new AiError('bad_request', 'Cada mensaje necesita un rol válido y texto.')
-	}
-}
-
-async function providerError(response: Response): Promise<AiError> {
-	const payload = (await response.json().catch(() => null)) as { error?: { type?: string } } | null
-	return new AiError(errorCodeOf(payload?.error?.type, response.status), `Anthropic respondió ${response.status}.`, response.status)
-}
-
-function errorCodeOf(type: string | undefined, status?: number): ChatErrorCode {
-	if (type === 'authentication_error' || type === 'permission_error' || status === 401 || status === 403) return 'auth'
-	if (type === 'rate_limit_error' || status === 429) return 'rate_limited'
-	if (type === 'overloaded_error' || status === 529 || status === 503) return 'overloaded'
-	if (type === 'invalid_request_error' || type === 'not_found_error' || type === 'request_too_large' || status === 400 || status === 404 || status === 413) return 'bad_request'
-	return 'provider'
-}
-
-function stopReasonOf(reason: null | string | undefined): ChatStopReason {
+function stopReasonOf(reason: null | string): ChatStopReason {
 	if (reason === 'end_turn' || reason === 'stop_sequence') return 'end'
-	if (reason === 'max_tokens' || reason === 'refusal') return reason
-	return 'other'
+	if (reason === 'max_tokens' || reason === 'model_context_window_exceeded') return 'max_tokens'
+	return reason === 'refusal' ? 'refusal' : 'other'
 }
 
-function usageOf(usage: AnthropicUsage | undefined): ChatUsage {
-	return { inputTokens: usage?.input_tokens ?? 0, outputTokens: usage?.output_tokens ?? 0 }
+function usageOf(usage: ModelMessage['usage']): ChatUsage {
+	const count = (name: string): number => Number(usage[name] ?? 0)
+	return { cacheReadTokens: count('cache_read_input_tokens'), cacheWriteTokens: count('cache_creation_input_tokens'), inputTokens: count('input_tokens'), outputTokens: count('output_tokens') }
 }
