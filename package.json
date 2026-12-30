@@ -34,7 +34,7 @@
 		"README.md"
 	],
 	"scripts": {
-		"build": "bun scripts/build-package.mjs",
+		"build": "meeko build-module",
 		"check": "bun check --no-script -p tsconfig.json",
 		"check:api": "bun scripts/check-api.ts",
 		"format": "prettier . --write",
@@ -48,11 +48,9 @@
 	},
 	"devDependencies": {
 		"@meekojs/eslint-plugin": "^1.16.0",
-		"@meekojs/meeko": "^2.7.0",
+		"@meekojs/meeko": "^2.15.0",
 		"@meekojs/prettier-plugin": "^1.16.0",
 		"@types/node": "^24.19.2",
-		"@typescript/typescript6": "6.0.2",
-		"esbuild": "0.28.2",
 		"eslint": "10.15.0",
 		"globals": "17.14.0",
 		"jiti": "2.7.0",
@@ -68,8 +66,5 @@
 	"packageManager": "bun@1.5.0",
 	"engines": {
 		"node": ">=24"
-	},
-	"trustedDependencies": [
-		"esbuild"
-	]
+	}
 }

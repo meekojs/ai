@@ -8,7 +8,7 @@ No hay `publish.yml`: el paquete sigue `private: true` y publicarlo lo decide Di
 
 Requiere Bun 1.5.0 y Node.js 24+: Bun instala, construye, comprueba los tipos y ejecuta las pruebas unitarias; ESLint y Prettier usan Node.js.
 
-- `bun install`, `bun run build` (`dist/`), `bun run check`, `bun run lint`, `bun run format:check`. Con `run`: `bun build` y `bun test` son órdenes propias de Bun, no los scripts.
+- `bun install`, `bun run build` (`meeko build-module`, a `dist/`), `bun run check`, `bun run lint`, `bun run format:check`. Con `run`: `bun build` y `bun test` son órdenes propias de Bun, no los scripts.
 - `bun run check:api` prueba el paquete contra la API real. Gasta dinero: solo con permiso de Diego, nunca en la CI. `bun run check:api tools cache` hace solo esas comprobaciones.
 - `bun run test`; una sola prueba: `bun test tests/<archivo>.test.ts`. También pasan con `node --import tsx --test`, que es como las ejecuta `core-main.yml`. Sin red: simulan `fetch`. Auxiliares en `tests/helpers.ts`.
 
